@@ -1,0 +1,18 @@
+export const Brand = {
+  ink: '#161A33',
+  inkSoft: '#252A4A',
+  primary: '#5148C8',
+  primarySoft: '#E9E8FA',
+  accent: '#DDF783',
+  background: '#F7F7FB',
+  surface: '#FFFFFF',
+  border: '#E4E5EE',
+  text: '#202338',
+  muted: '#74788E',
+  success: '#197A55',
+  successSoft: '#E5F5EE',
+  warning: '#9B5B00',
+  warningSoft: '#FFF3D7',
+  danger: '#B42335',
+  dangerSoft: '#FDECEF',
+} as const;
