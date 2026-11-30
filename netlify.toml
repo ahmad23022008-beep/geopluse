@@ -1,0 +1,18 @@
+[build]
+  command = "npm --prefix backend ci && npm --prefix backend run build && npm --prefix backend prune --omit=dev --omit=optional --omit=peer && npm run build"
+  publish = "dist"
+  functions = "backend/netlify/functions"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["express"]
+  included_files = ["backend/generated/prisma/libquery_engine-rhel-openssl-3.0.x.so.node"]
+
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api/api/:splat"
+  status = 200
+  force = true

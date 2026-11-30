@@ -1,6 +1,6 @@
 # GeoPulse Attendance API
 
-This is a separate Express/TypeScript API. It uses the existing Prisma schema at `../prisma/schema.prisma`; it does not create a database or run migrations.
+This is the Express/TypeScript API used by both the standalone Node server and the Netlify Function. It uses the existing Prisma schema at `../prisma/schema.prisma`; it does not create a database or run database migrations.
 
 ## Setup
 
@@ -20,7 +20,7 @@ npm run prisma:generate
 npx prisma validate --schema ../prisma/schema.prisma
 ```
 
-Selfie attendance requires the additive SQL migration at `../prisma/migrations/20261111_add_attendance_photos/migration.sql`. Review it against the live policies, then apply it through the database administrator's normal migration process before deploying the client/API changes. The migration adds nullable evidence fields to the existing attendance table, creates a private JPEG-only Storage bucket, and adds admin-only attendance/photo read policies plus employee-owned upload/read policies. It does not modify existing policies or automatically change the database. Verify that `employees.role` uses the `admin` value and employees can read their own employee row before applying it.
+Selfie attendance requires the additive SQL migrations at `../prisma/migrations/20261111_add_attendance_photos/migration.sql` and `../prisma/migrations/20261118_direct_attendance_photo_uploads/migration.sql`. Review them against the live policies, then apply them through the database administrator's normal migration process before deploying the client/API changes. The first migration adds nullable evidence fields, creates the private JPEG-only Storage bucket, and adds photo read/upload policies. The second tightens Storage policies to active employees and permits deletion only of unrecorded photos owned by the caller. Neither migration changes the Prisma database architecture or makes the bucket public. Verify that `employees.role` uses the `admin` value and employees can read their own employee row before applying either migration.
 
 The optional default office is configured by `../prisma/migrations/20261116_set_default_office_location/migration.sql`. Apply it only if the optional work-location endpoint or future geofence features need it. Employee attendance does not read office configuration and is not restricted by an office radius.
 
@@ -107,19 +107,94 @@ Attendance writes run in an authenticated transaction that sets the verified Sup
 
 Attendance history includes a short-lived signed URL for each of the caller's own stored selfie photos; older rows without photo evidence return `photo_url: null`. The photo bucket remains private.
 
-## Deployment
+## Netlify Functions Deployment
 
-Deploy `backend/` to a Node.js host (Render, Railway, Fly.io, or an equivalent provider). Use Node 20.19+ or 22+ and configure:
+The repository-root `netlify.toml` builds the existing Vite frontend to `dist`
+and the backend to `backend/dist`, then deploys the function in
+`backend/netlify/functions`. The function imports the module-scoped Prisma and
+Supabase clients from the backend build and adapts the existing `createApp()`
+with `serverless-http`. It does not call `app.listen()`. The standalone
+`src/server.ts` and `npm start` remain available for other Node hosts.
+
+Netlify build settings:
+
+- Base directory: repository root.
+- Build command: provided by `netlify.toml`; it installs backend dependencies,
+  builds/generates Prisma, prunes backend development/optional/peer tooling,
+  then runs the existing frontend build.
+- Publish directory: `dist`.
+- Functions directory: `backend/netlify/functions`.
+- Node runtime: Node 22; the Prisma generator includes the
+  `rhel-openssl-3.0.x` query engine target.
+- The `/api/*` rewrite forwards to the catch-all `api` function while retaining
+  the `/api` route prefix expected by Express. The adapter strips the function
+  invocation prefix; public URLs and response shapes remain unchanged.
+
+Set function-scoped variables through the Netlify UI, CLI, or API (not in
+`netlify.toml`):
+
+| Variable | Use |
+|---|---|
+| `FRONTEND_ORIGIN` | Required exact frontend origin(s), comma-separated when needed. |
+| `DATABASE_URL` | Required runtime PostgreSQL connection for the existing RLS-aware Prisma access; use the approved pooled connection. |
+| `DIRECT_URL` | Required by the existing backend configuration and Prisma schema. |
+| `SUPABASE_URL` | Required project URL for server-side Auth verification and private Storage operations. |
+| `SUPABASE_ANON_KEY` | Required public anon/publishable key; requests use the caller's verified access token and Storage RLS. |
+| `NODE_ENV` | Set to `production` for deployed error handling. |
+| `TRUST_PROXY_HOPS` | Set only to the number of trusted proxies if the Express IP handling requires it. |
+| `ATTENDANCE_PHOTO_BUCKET` | Existing config defaults to `attendance-photos`; any supplied value must remain exactly that literal. |
+| `MAX_GPS_ACCURACY_METERS` | Optional; defaults to `20`. |
+| `ATTENDANCE_TIME_ZONE` | Optional; defaults to `Asia/Jakarta`. |
+
+`PORT` remains for standalone hosting and is unused by Netlify Functions. No
+Supabase service-role or other privileged Storage credential is required for
+direct employee uploads. Never put `DATABASE_URL`, `DIRECT_URL`, or any
+service-role credential in a `VITE_*` variable. The public anon key may be used
+in the frontend as `VITE_SUPABASE_ANON_KEY`.
+
+Frontend build variables:
+
+- `VITE_SUPABASE_URL`
+- `VITE_SUPABASE_ANON_KEY`
+- `VITE_ATTENDANCE_API_URL`, set to the same Netlify site origin (without an
+  `/api` suffix), then rebuild the frontend.
+
+Before deploying, review and apply the two Storage/photo migrations above in the
+target Supabase project. Confirm the bucket is private, has a 5 MB limit and
+JPEG MIME restriction, RLS is enabled, and the policies permit only active
+employees to upload/read their own permitted paths, active admins to read
+evidence, and owners to delete only unreferenced uploads. Verify employee-row
+RLS and the actual `authenticated` role setup as described earlier in this
+README. These project-level checks cannot be completed by a local build.
+
+Netlify Function requests contain only JSON photo metadata and a Storage path.
+The browser validates the 5 MB JPEG, obtains a server-issued employee path,
+uploads with its existing authenticated session and `upsert: false`, then
+submits GPS and path metadata. The API verifies Storage metadata and path before
+writing attendance. Admin and employee evidence viewing continues to use
+five-minute signed URLs. The bucket remains private.
+
+Deploy from the repository root using the linked Netlify site (`netlify deploy`
+or the site's Git-based deploy). After deployment, smoke-test `/api/health`,
+authenticated upload-intent, direct upload, check-in/check-out, history, and
+admin evidence with a dedicated staging employee. Do not claim live Storage or
+RLS validation based only on these local tests.
+
+## Standalone Node Deployment
+
+For other hosting providers, use Node 20.19+ or 22+:
 
 - Build command: `npm ci && npm run build && npm prune --omit=dev --omit=optional`
 - Start command: `npm start`
 - Health check path: `/api/health`
 - Environment variables from `.env.example` in the host's secret/configuration UI.
 
-The build runs `prisma generate` from the shared schema; it does not connect to the database or run migrations. Generate during the build stage, then prune dev tools and optional peer dependencies for runtime. This removes the Prisma CLI/config dependency chain from the deployed runtime install; it does not resolve the development lockfile advisory reported by plain `npm audit` or `npm audit --omit=dev`. Keep the generated `backend/generated/prisma` directory available to the built server artifact. Configure the API's TLS/HTTPS on the hosting provider. Set `FRONTEND_ORIGIN` to the exact production web origin, not `*`. In the frontend hosting environment (for example Netlify), set `VITE_ATTENDANCE_API_URL` to the HTTPS API origin and rebuild the frontend.
+The build runs `prisma generate` from the shared schema; it does not connect to
+the database or run migrations. Keep `backend/generated/prisma` available to the
+server artifact. Set `FRONTEND_ORIGIN` to exact production origins, not `*`.
 
 ## Staging Integration Test
 
 No production Supabase credentials are needed for unit tests. For a real integration test, use an isolated **staging Supabase project** and a dedicated active test employee whose UUID matches a Supabase Auth user. Do not test by inserting attendance for a real employee or by deleting attendance rows afterward. Ensure existing RLS policies allow the `authenticated` identity to read its employee and insert/read only its own attendance. An active office is not required for attendance. Verify role attributes/membership/policies with the read-only queries above before starting the API.
 
-Configure staging variables in `backend/.env` locally or in the API host's secret manager, then run `npm run prisma:generate`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run dev`. Obtain a short-lived access token for the dedicated staging test account locally; do not paste it into chat or commit it. In PowerShell, call `POST /api/attendance/check-in` and `POST /api/attendance/check-out` with a real device location, accuracy, timestamp, and selfie. Verify both responses contain `verified`, the submitted GPS evidence, and a private photo record. These calls create staging attendance records and are intentionally not automatically cleaned up.
+Configure staging variables in `backend/.env` locally or in the API host's secret manager, then run `npm run prisma:generate`, `npm run typecheck`, `npm test`, `npm run build`, and `npm run dev`. Obtain a short-lived access token for the dedicated staging test account locally; do not paste it into chat or commit it. For each attendance request, call `POST /api/attendance/photo-upload`, upload the JPEG directly to the returned private Storage path, then call `POST /api/attendance/check-in` or `check-out` with GPS and `photo_path` JSON metadata. Verify the response is `verified`, GPS evidence is stored, the private object is associated with that row, and history/admin viewing returns short-lived signed URLs. These calls create staging attendance records and are intentionally not automatically cleaned up. Live RLS, private Storage, signed-URL expiry, and serverless connection behavior require staging verification.

@@ -1,17 +1,15 @@
-import { randomUUID } from 'node:crypto';
 import cors from 'cors';
 import express, { type ErrorRequestHandler } from 'express';
-import multer from 'multer';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
-import { fileTypeFromBuffer } from 'file-type';
-import { ZodError } from 'zod';
+import { ZodError, z } from 'zod';
 import type { PrismaClient } from '../generated/prisma/index.js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { ApiConfig } from './config.js';
 import { createAuthMiddleware, type AuthenticatedRequest } from './auth.js';
 import {
   attendancePayloadSchema,
+  createAttendancePhotoPath,
   createAttendance,
   getAttendancePhotoEvidence,
   getActiveWorkLocation,
@@ -31,10 +29,6 @@ export interface AppDependencies {
 export function createApp({ prisma, supabase, config, photoStorage }: AppDependencies) {
   const app = express();
   const authenticate = createAuthMiddleware(supabase);
-  const photoUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 6, parts: 7 },
-  }).single('photo');
 
   app.disable('x-powered-by');
   if (config.trustProxyHops > 0) app.set('trust proxy', config.trustProxyHops);
@@ -84,41 +78,67 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
     }
   });
 
+  app.post('/api/attendance/photo-upload', authenticate, async (request, response, next) => {
+    try {
+      const authRequest = request as AuthenticatedRequest;
+      if (!authRequest.authUser || !authRequest.authClaims) {
+        throw new ApiError(401, 'unauthorized', 'Authentication is required.');
+      }
+
+      const { type } = z.object({
+        type: z.enum(['check_in', 'check_out']),
+      }).strict().parse(request.body);
+      const photoPath = await createAttendancePhotoPath(
+        prisma,
+        authRequest.authUser.id,
+        authRequest.authClaims,
+        type
+      );
+      response.status(201).json({ photo_path: photoPath });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   const postAttendance = (type: 'check_in' | 'check_out') => async (
     request: express.Request,
     response: express.Response,
     next: express.NextFunction
   ) => {
+    const authRequest = request as AuthenticatedRequest;
+    let cleanupPath: string | undefined;
+    let attendanceCommitted = false;
     try {
-      const authRequest = request as AuthenticatedRequest;
       if (!authRequest.authUser || !authRequest.authClaims || !authRequest.accessToken) {
         throw new ApiError(401, 'unauthorized', 'Authentication is required.');
       }
 
-      const file = request.file;
-      if (!file) {
-        throw new ApiError(400, 'photo_required', 'A confirmed selfie photo is required.');
+      const body = request.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new ApiError(400, 'invalid_request', 'Request body is invalid.');
       }
-      const imageType = await fileTypeFromBuffer(file.buffer);
-      if (!imageType || imageType.mime !== 'image/jpeg') {
-        throw new ApiError(415, 'invalid_photo_format', 'Attendance photos must be valid JPEG images.');
+      const photoPath = 'photo_path' in body && typeof body.photo_path === 'string'
+        ? body.photo_path
+        : null;
+      if (!photoPath) {
+        throw new ApiError(400, 'photo_required', 'A confirmed selfie photo reference is required.');
       }
+      const photoPathParts = photoPath.split('/');
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (
+        photoPathParts.length !== 3 ||
+        photoPathParts[0] !== authRequest.authUser.id ||
+        !uuidPattern.test(photoPathParts[1] ?? '') ||
+        photoPathParts[2] !== `${type}.jpg`
+      ) {
+        throw new ApiError(400, 'invalid_photo_reference', 'Attendance photo reference is invalid.');
+      }
+      cleanupPath = photoPath;
+      await photoStorage.verify(authRequest.accessToken, photoPath);
 
-      const fields = request.body as Record<string, unknown>;
-      const allowedFields = new Set(['latitude', 'longitude', 'accuracy', 'timestamp', 'workLocationId']);
-      if (Object.keys(fields).some((field) => !allowedFields.has(field))) {
-        throw new ApiError(400, 'invalid_request', 'Request contains unsupported attendance fields.');
-      }
-      const payload = attendancePayloadSchema.parse({
-        latitude: typeof fields.latitude === 'string' ? Number(fields.latitude) : Number.NaN,
-        longitude: typeof fields.longitude === 'string' ? Number(fields.longitude) : Number.NaN,
-        accuracy: typeof fields.accuracy === 'string' ? Number(fields.accuracy) : Number.NaN,
-        timestamp: fields.timestamp,
-        workLocationId: fields.workLocationId,
-      });
-
-      const attendanceId = randomUUID();
-      const photoPath = `${authRequest.authUser.id}/${attendanceId}/${type}.jpg`;
+      const attendanceFields = { ...body };
+      delete attendanceFields.photo_path;
+      const payload = attendancePayloadSchema.parse(attendanceFields);
       const capturedAt = new Date();
       const row = await createAttendance(
         prisma,
@@ -128,12 +148,12 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
         type,
         payload,
         {
-          attendanceId,
+          attendanceId: photoPathParts[1]!,
           path: photoPath,
           capturedAt,
-          upload: () => photoStorage.upload(authRequest.accessToken!, photoPath, file.buffer),
         }
       );
+      attendanceCommitted = true;
       const result = serializeAttendance(row);
       if (
         result.verification_status !== 'verified' ||
@@ -146,12 +166,22 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
       }
       response.status(201).json(result);
     } catch (error) {
+      if (cleanupPath && authRequest.accessToken && !attendanceCommitted) {
+        try {
+          await photoStorage.remove(authRequest.accessToken, cleanupPath);
+        } catch (cleanupError) {
+          console.error('Failed to clean up an unrecorded attendance photo', {
+            path: cleanupPath,
+            error: cleanupError instanceof Error ? cleanupError.message : 'Unknown cleanup error',
+          });
+        }
+      }
       next(error);
     }
   };
 
-  app.post('/api/attendance/check-in', authenticate, photoUpload, postAttendance('check_in'));
-  app.post('/api/attendance/check-out', authenticate, photoUpload, postAttendance('check_out'));
+  app.post('/api/attendance/check-in', authenticate, postAttendance('check_in'));
+  app.post('/api/attendance/check-out', authenticate, postAttendance('check_out'));
 
   app.get('/api/attendance/history', authenticate, async (request, response, next) => {
     try {
@@ -237,17 +267,6 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
           field: issue.path.join('.'),
           message: issue.message,
         })),
-      });
-      return;
-    }
-
-    if (error instanceof multer.MulterError) {
-      const tooLarge = error.code === 'LIMIT_FILE_SIZE';
-      response.status(tooLarge ? 413 : 400).json({
-        error: tooLarge ? 'photo_too_large' : 'invalid_photo_upload',
-        message: tooLarge
-          ? 'Attendance photo exceeds the 5 MB limit.'
-          : 'Attendance photo upload is invalid.',
       });
       return;
     }

@@ -8,17 +8,12 @@ import type { PrismaClient } from '../../generated/prisma/index.js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createApp } from '../app.js';
 import { loadConfig, type ApiConfig } from '../config.js';
+import { ApiError } from '../errors.js';
+import { createNetlifyHandler } from '../netlifyAdapter.js';
 
 const employeeId = '00000000-0000-4000-8000-000000000001';
 const otherEmployeeId = '00000000-0000-4000-8000-000000000002';
 const officeId = '00000000-0000-4000-8000-000000000010';
-const validJpeg = Buffer.from('ffd8ffe000104a46494600010100000100010000', 'hex');
-
-function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
-}
 
 function makeJwt(subject: string, tokenId: string, expiresAt = Math.floor(Date.now() / 1000) + 3600): string {
   const claims = Buffer.from(JSON.stringify({
@@ -86,7 +81,9 @@ class MemoryPrisma {
   }>();
   records: StoredAttendance[] = [];
   photoObjects = new Set<string>();
-  failPhotoUpload = false;
+  photoMetadata = new Map<string, { contentType: string; size: number }>();
+  failPhotoVerification = false;
+  failAttendanceCreate = false;
   roleSetupCount = 0;
   jwtClaimSetupCount = 0;
   failAttendanceReads = false;
@@ -111,7 +108,7 @@ class MemoryPrisma {
             employee_id?: string;
             attendance_date?: Date | { lt: Date };
             type?: string;
-            photo_path?: { not: null };
+            photo_path?: { not: null } | string;
           };
           orderBy?: Array<Record<string, string>>;
           take?: number;
@@ -120,7 +117,8 @@ class MemoryPrisma {
           let rows = this.records.filter((row) => {
             if (where.employee_id && row.employee_id !== where.employee_id) return false;
             if (where.type && row.type !== where.type) return false;
-            if (where.photo_path && row.photo_path === null) return false;
+            if (where.photo_path && typeof where.photo_path === 'string' && row.photo_path !== where.photo_path) return false;
+            if (where.photo_path && typeof where.photo_path !== 'string' && row.photo_path === null) return false;
             if (where.attendance_date instanceof Date && !sameDate(row.attendance_date, where.attendance_date)) return false;
             if (
               where.attendance_date && !(where.attendance_date instanceof Date) &&
@@ -139,15 +137,17 @@ class MemoryPrisma {
         },
         findFirst: async ({ where, orderBy }: {
           where: {
-            employee_id: string;
+            employee_id?: string;
             attendance_date?: Date | { lt: Date };
             type?: string;
+            photo_path?: string;
           };
           orderBy?: { attendance_date?: string };
         }) => {
           let rows = this.records.filter((row) => {
-            if (row.employee_id !== where.employee_id) return false;
+            if (where.employee_id && row.employee_id !== where.employee_id) return false;
             if (where.type && row.type !== where.type) return false;
+            if (where.photo_path && row.photo_path !== where.photo_path) return false;
             if (where.attendance_date instanceof Date && !sameDate(row.attendance_date, where.attendance_date)) return false;
             if (
               where.attendance_date && !(where.attendance_date instanceof Date) &&
@@ -161,6 +161,7 @@ class MemoryPrisma {
           return rows[0] ?? null;
         },
         create: async ({ data }: { data: Omit<StoredAttendance, 'created_at' | 'address_label' | 'note'> }) => {
+          if (this.failAttendanceCreate) throw new Error('private database connection detail');
           const row: StoredAttendance = {
             ...data,
             address_label: null,
@@ -272,9 +273,27 @@ async function withApi(
     supabase,
     config: { ...config, nodeEnv: options.nodeEnv ?? config.nodeEnv },
     photoStorage: {
-      upload: async (_accessToken, path) => {
-        if (database.failPhotoUpload) throw new Error('private storage detail');
+      verify: async (_accessToken, path) => {
         database.photoObjects.add(path);
+        if (database.failPhotoVerification) {
+          throw new ApiError(502, 'photo_verification_failed', 'The uploaded attendance photo could not be verified.');
+        }
+        const metadata = database.photoMetadata.get(path) ?? { contentType: 'image/jpeg', size: 1024 };
+        if (metadata.contentType !== 'image/jpeg') {
+          throw new ApiError(415, 'invalid_photo_format', 'Attendance photos must be valid JPEG images.');
+        }
+        if (metadata.size > 5 * 1024 * 1024) {
+          throw new ApiError(413, 'photo_too_large', 'Attendance photo exceeds the 5 MB limit.');
+        }
+        if (!Number.isSafeInteger(metadata.size) || metadata.size <= 0) {
+          throw new ApiError(422, 'invalid_photo_metadata', 'Attendance photo metadata is invalid.');
+        }
+      },
+      remove: async (_accessToken, path) => {
+        if (database.records.some((row) => row.photo_path === path)) {
+          throw new Error('Referenced attendance photos cannot be removed.');
+        }
+        database.photoObjects.delete(path);
       },
       createSignedUrl: async (_accessToken, path) => {
         if (!database.photoObjects.has(path)) throw new Error('Photo object not found.');
@@ -299,7 +318,7 @@ async function withApi(
 async function callApi(
   baseUrl: string,
   path: string,
-  options: { token?: string; method?: string; body?: unknown; photo?: boolean; photoBytes?: Buffer } = {}
+  options: { token?: string; method?: string; body?: unknown; photo?: boolean; photoPath?: string } = {}
 ) {
   const headers = new Headers();
   if (options.token) {
@@ -307,20 +326,16 @@ async function callApi(
   }
   let body: BodyInit | undefined;
   if (options.body !== undefined && path.startsWith('/api/attendance/check-')) {
-    const formData = new FormData();
-    if (options.body && typeof options.body === 'object') {
-      for (const [key, value] of Object.entries(options.body)) {
-        formData.append(key, String(value));
-      }
+    const data = options.body && typeof options.body === 'object'
+      ? { ...options.body as Record<string, unknown> }
+      : {};
+    if (options.photo !== false && !('photo_path' in data)) {
+      const ownerId = options.token === 'other-token' ? otherEmployeeId : employeeId;
+      const type = path.endsWith('/check-out') ? 'check_out' : 'check_in';
+      data.photo_path = options.photoPath ?? `${ownerId}/${randomUUID()}/${type}.jpg`;
     }
-    if (options.photo !== false) {
-      formData.append(
-        'photo',
-        new Blob([copyToArrayBuffer(options.photoBytes ?? validJpeg)], { type: 'image/jpeg' }),
-        'selfie.jpg'
-      );
-    }
-    body = formData;
+    headers.set('Content-Type', 'application/json');
+    body = JSON.stringify(data);
   } else if (options.body !== undefined) {
     headers.set('Content-Type', 'application/json');
     body = JSON.stringify(options.body);
@@ -340,12 +355,55 @@ test('health is public and does not expose configuration', async () => {
   });
 });
 
+test('Netlify adapter initializes the Express API without starting a listener', async () => {
+  const database = new MemoryPrisma();
+  const handler = createNetlifyHandler({
+    prisma: database.client as PrismaClient,
+    supabase: { auth: { getUser: async () => ({ data: { user: null }, error: null }) } } as unknown as SupabaseClient,
+    config,
+    photoStorage: {
+      verify: async () => undefined,
+      remove: async () => undefined,
+      createSignedUrl: async () => 'https://private.example/signed',
+    },
+  });
+  const result = await handler({
+    httpMethod: 'GET',
+    path: '/api/health',
+    requestContext: { identity: { sourceIp: '127.0.0.1' } },
+    headers: {},
+    queryStringParameters: null,
+    multiValueQueryStringParameters: null,
+    body: null,
+    isBase64Encoded: false,
+  }, {});
+  const response = result as { statusCode: number; body: string };
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(JSON.parse(response.body), {
+    status: 'ok',
+    service: 'geopulse-attendance-api',
+  });
+
+  const historyResult = await handler({
+    httpMethod: 'GET',
+    path: '/.netlify/functions/api/api/attendance/history',
+    requestContext: { identity: { sourceIp: '127.0.0.1' } },
+    headers: {},
+    queryStringParameters: { limit: '100' },
+    multiValueQueryStringParameters: null,
+    body: null,
+    isBase64Encoded: false,
+  }, {});
+  assert.equal((historyResult as { statusCode: number }).statusCode, 401);
+});
+
 test('missing and invalid bearer tokens are rejected', async () => {
   await withApi(async (baseUrl) => {
     const protectedRoutes = [
       { path: '/api/work-locations/active' },
       { path: '/api/attendance/history' },
       { path: '/api/admin/attendance-photos' },
+      { path: '/api/attendance/photo-upload', method: 'POST' },
       { path: '/api/attendance/check-in', method: 'POST' },
       { path: '/api/attendance/check-out', method: 'POST' },
     ];
@@ -517,7 +575,7 @@ test('check-in and check-out succeed with server time and verified response', as
   });
 });
 
-test('attendance requires a valid selfie and rolls back if photo storage fails', async () => {
+test('attendance requires a valid private JPEG photo reference', async () => {
   await withApi(async (baseUrl, database) => {
     const missingPhoto = await callApi(baseUrl, '/api/attendance/check-in', {
       token: 'valid-token',
@@ -529,35 +587,117 @@ test('attendance requires a valid selfie and rolls back if photo storage fails',
     assert.equal((await missingPhoto.json()).error, 'photo_required');
     assert.equal(database.records.length, 0);
 
+    const invalidPhotoPath = `${employeeId}/${randomUUID()}/check_in.jpg`;
+    database.photoMetadata.set(invalidPhotoPath, { contentType: 'image/png', size: 1024 });
     const invalidPhoto = await callApi(baseUrl, '/api/attendance/check-in', {
       token: 'valid-token',
       method: 'POST',
-      body: validPayload,
-      photoBytes: Buffer.from('not an image'),
+      body: { ...validPayload, photo_path: invalidPhotoPath },
     });
     assert.equal(invalidPhoto.status, 415);
     assert.equal((await invalidPhoto.json()).error, 'invalid_photo_format');
     assert.equal(database.records.length, 0);
+    assert.equal(database.photoObjects.size, 0);
 
+    const tooLargePhotoPath = `${employeeId}/${randomUUID()}/check_in.jpg`;
+    database.photoMetadata.set(tooLargePhotoPath, {
+      contentType: 'image/jpeg',
+      size: 5 * 1024 * 1024 + 1,
+    });
     const tooLarge = await callApi(baseUrl, '/api/attendance/check-in', {
       token: 'valid-token',
       method: 'POST',
-      body: validPayload,
-      photoBytes: Buffer.alloc(5 * 1024 * 1024 + 1, 0xff),
+      body: { ...validPayload, photo_path: tooLargePhotoPath },
     });
     assert.equal(tooLarge.status, 413);
     assert.equal((await tooLarge.json()).error, 'photo_too_large');
     assert.equal(database.records.length, 0);
+    assert.equal(database.photoObjects.size, 0);
 
-    database.failPhotoUpload = true;
+    database.failPhotoVerification = true;
     const failedUpload = await callApi(baseUrl, '/api/attendance/check-in', {
       token: 'valid-token',
       method: 'POST',
       body: validPayload,
     });
     assert.equal(failedUpload.status, 502);
-    assert.equal((await failedUpload.json()).error, 'photo_upload_failed');
+    assert.equal((await failedUpload.json()).error, 'photo_verification_failed');
     assert.equal(database.records.length, 0);
+    assert.equal(database.photoObjects.size, 0);
+  });
+});
+
+test('the full 5 MB photo limit remains accepted', async () => {
+  await withApi(async (baseUrl, database) => {
+    const photoPath = `${employeeId}/${randomUUID()}/check_in.jpg`;
+    database.photoMetadata.set(photoPath, {
+      contentType: 'image/jpeg',
+      size: 5 * 1024 * 1024,
+    });
+    const response = await callApi(baseUrl, '/api/attendance/check-in', {
+      token: 'valid-token',
+      method: 'POST',
+      body: { ...validPayload, photo_path: photoPath },
+    });
+    assert.equal(response.status, 201);
+    assert.equal(database.records[0]?.photo_path, photoPath);
+    assert.equal(database.photoObjects.has(photoPath), true);
+  });
+});
+
+test('photo upload paths are issued only to active authenticated employees', async () => {
+  await withApi(async (baseUrl) => {
+    const response = await callApi(baseUrl, '/api/attendance/photo-upload', {
+      token: 'valid-token',
+      method: 'POST',
+      body: { type: 'check_in' },
+    });
+    assert.equal(response.status, 201);
+    const result = await response.json();
+    assert.match(
+      result.photo_path,
+      new RegExp(`^${employeeId}/[0-9a-f-]{36}/check_in\\.jpg$`)
+    );
+  });
+
+  await withApi(async (baseUrl, database) => {
+    const response = await callApi(baseUrl, '/api/attendance/photo-upload', {
+      token: 'valid-token',
+      method: 'POST',
+      body: { type: 'check_in' },
+    });
+    assert.equal(response.status, 403);
+    assert.equal(database.records.length, 0);
+  }, { activeEmployee: false });
+});
+
+test('cross-employee photo references are rejected without deleting another employee object', async () => {
+  await withApi(async (baseUrl, database) => {
+    const otherPhoto = `${otherEmployeeId}/${randomUUID()}/check_in.jpg`;
+    database.photoObjects.add(otherPhoto);
+    const response = await callApi(baseUrl, '/api/attendance/check-in', {
+      token: 'valid-token',
+      method: 'POST',
+      body: { ...validPayload, photo_path: otherPhoto },
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'invalid_photo_reference');
+    assert.equal(database.photoObjects.has(otherPhoto), true);
+    assert.equal(database.records.length, 0);
+  });
+});
+
+test('database submission failure cleans up an uploaded but unrecorded photo', async () => {
+  await withApi(async (baseUrl, database) => {
+    database.failAttendanceCreate = true;
+    const response = await callApi(baseUrl, '/api/attendance/check-in', {
+      token: 'valid-token',
+      method: 'POST',
+      body: validPayload,
+    });
+    assert.equal(response.status, 500);
+    assert.equal(database.records.length, 0);
+    assert.equal(database.photoObjects.size, 0);
   });
 });
 

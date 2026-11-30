@@ -62,6 +62,48 @@ export interface AttendancePhotoEvidence {
   distance_to_office_m: number | null;
 }
 
+const ATTENDANCE_PHOTO_BUCKET = 'attendance-photos';
+const MAX_ATTENDANCE_PHOTO_BYTES = 5 * 1024 * 1024;
+
+async function getApiErrorMessage(response: Response, fallback: string): Promise<string> {
+  const result: unknown = await response.json().catch(() => null);
+  if (
+    result && typeof result === 'object' && 'message' in result &&
+    typeof result.message === 'string'
+  ) {
+    return result.message;
+  }
+  return `${fallback} (${response.status}).`;
+}
+
+async function signOutForInvalidSession(message: string): Promise<never> {
+  const { error } = await supabase.auth.signOut();
+  if (error) {
+    throw new Error(`${message} Gagal mengakhiri sesi: ${error.message}`);
+  }
+  throw new Error(message);
+}
+
+async function cleanupUploadedPhoto(path: string): Promise<void> {
+  const { error } = await supabase.storage.from(ATTENDANCE_PHOTO_BUCKET).remove([path]);
+  if (error) {
+    console.error('Failed to clean up an unrecorded attendance photo', path, error.message);
+  }
+}
+
+async function validateJpegPhoto(photo: Blob): Promise<void> {
+  if (photo.size <= 0 || photo.size > MAX_ATTENDANCE_PHOTO_BYTES) {
+    throw new Error('Ukuran foto harus lebih dari 0 dan tidak melebihi 5 MB.');
+  }
+  if (photo.type !== 'image/jpeg' || photo.size < 3) {
+    throw new Error('Foto presensi harus berformat JPEG.');
+  }
+  const signature = new Uint8Array(await photo.slice(0, 3).arrayBuffer());
+  if (signature[0] !== 0xff || signature[1] !== 0xd8 || signature[2] !== 0xff) {
+    throw new Error('Foto presensi harus berformat JPEG.');
+  }
+}
+
 function isValidAttendanceDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00.000Z`);
@@ -236,92 +278,145 @@ export async function submitAttendance(
     throw new Error('Layanan absensi backend belum dikonfigurasi. Check-in tidak dikirim.');
   }
 
+  await validateJpegPhoto(photo);
+
   const { data, error: sessionError } = await supabase.auth.getSession();
-  const accessToken = data.session?.access_token;
+  const session = data.session;
+  const accessToken = session?.access_token;
   if (sessionError || !accessToken) {
     throw new Error('Sesi login tidak valid. Silakan masuk kembali.');
   }
 
-  const formData = new FormData();
-  formData.append('latitude', String(location.latitude));
-  formData.append('longitude', String(location.longitude));
-  formData.append('accuracy', String(location.accuracy));
-  formData.append('timestamp', location.timestamp);
-  formData.append('photo', photo, 'selfie.jpg');
+  const { data: userData, error: userError } = await supabase.auth.getUser(accessToken);
+  if (userError || !userData.user || userData.user.id !== session.user.id) {
+    await signOutForInvalidSession('Sesi login tidak valid. Silakan masuk kembali.');
+  }
 
-  const response = await fetch(`${apiUrl}/api/attendance/${type}`, {
+  const intentResponse = await fetch(`${apiUrl}/api/attendance/photo-upload`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
     },
-    body: formData,
+    body: JSON.stringify({ type: type === 'check-in' ? 'check_in' : 'check_out' }),
   });
-
-  const result: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    if (response.status === 401) {
-      const { error: signOutError } = await supabase.auth.signOut();
-      if (signOutError) {
-        throw new Error(`Sesi login tidak valid dan gagal diakhiri: ${signOutError.message}`);
-      }
-      throw new Error('Sesi login tidak valid. Silakan masuk kembali.');
+  if (!intentResponse.ok) {
+    const message = await getApiErrorMessage(intentResponse, 'Server menolak persiapan foto presensi');
+    if (intentResponse.status === 401) {
+      await signOutForInvalidSession('Sesi login tidak valid. Silakan masuk kembali.');
     }
-    const message =
-      result && typeof result === 'object' && 'message' in result &&
-      typeof result.message === 'string'
-        ? result.message
-        : `Server absensi menolak permintaan (${response.status}).`;
     throw new Error(message);
   }
 
+  const intentResult: unknown = await intentResponse.json().catch(() => null);
   if (
-    !result ||
-    typeof result !== 'object' ||
-    !('id' in result) ||
-    typeof result.id !== 'string' ||
-    !('employee_id' in result) ||
-    typeof result.employee_id !== 'string' ||
-    result.employee_id !== data.session?.user.id ||
-    !('type' in result) ||
-    result.type !== (type === 'check-in' ? 'check_in' : 'check_out') ||
-    !('attendance_date' in result) ||
-    typeof result.attendance_date !== 'string' ||
-    !isValidAttendanceDate(result.attendance_date) ||
-    !('checked_at' in result) ||
-    typeof result.checked_at !== 'string' ||
-    !isValidTimestamp(result.checked_at) ||
-    !('photo_captured_at' in result) ||
-    typeof result.photo_captured_at !== 'string' ||
-    !isValidTimestamp(result.photo_captured_at) ||
-    !('latitude' in result) ||
-    typeof result.latitude !== 'number' ||
-    !Number.isFinite(result.latitude) ||
-    result.latitude < -90 ||
-    result.latitude > 90 ||
-    !('longitude' in result) ||
-    typeof result.longitude !== 'number' ||
-    !Number.isFinite(result.longitude) ||
-    result.longitude < -180 ||
-    result.longitude > 180 ||
-    !('gps_accuracy_m' in result) ||
-    typeof result.gps_accuracy_m !== 'number' ||
-    !Number.isFinite(result.gps_accuracy_m) ||
-    result.gps_accuracy_m <= 0 ||
-    !('distance_to_office_m' in result) ||
-    (result.distance_to_office_m !== null &&
-      (typeof result.distance_to_office_m !== 'number' ||
-        !Number.isFinite(result.distance_to_office_m))) ||
-    !('is_within_geofence' in result) ||
-    (result.is_within_geofence !== null && typeof result.is_within_geofence !== 'boolean') ||
-    !('office_id' in result) ||
-    (result.office_id !== null && typeof result.office_id !== 'string') ||
-    !('verification_status' in result) ||
-    result.verification_status !== 'verified'
+    !intentResult || typeof intentResult !== 'object' ||
+    !('photo_path' in intentResult) || typeof intentResult.photo_path !== 'string'
   ) {
-    throw new Error('Server belum mengembalikan absensi dengan status verified.');
+    throw new Error('Server mengembalikan referensi foto presensi yang tidak valid.');
+  }
+  const photoPath = intentResult.photo_path;
+  const photoPathParts = photoPath.split('/');
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (
+    photoPathParts.length !== 3 ||
+    photoPathParts[0] !== session.user.id ||
+    !uuidPattern.test(photoPathParts[1] ?? '') ||
+    photoPathParts[2] !== `${type === 'check-in' ? 'check_in' : 'check_out'}.jpg`
+  ) {
+    throw new Error('Server mengembalikan referensi foto presensi yang tidak valid.');
   }
 
-  return result as VerifiedAttendanceDB;
+  try {
+    const { error: uploadError } = await supabase.storage
+      .from(ATTENDANCE_PHOTO_BUCKET)
+      .upload(photoPath, photo, { contentType: 'image/jpeg', upsert: false });
+    if (uploadError) {
+      throw new Error('Foto gagal diunggah ke penyimpanan privat. Silakan coba lagi.');
+    }
+  } catch (error) {
+    await cleanupUploadedPhoto(photoPath);
+    throw error;
+  }
+  let attendanceCommitted = false;
+  let unauthorized = false;
+  try {
+    const response = await fetch(`${apiUrl}/api/attendance/${type}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        ...location,
+        photo_path: photoPath,
+      }),
+    });
+
+    if (!response.ok) {
+      unauthorized = response.status === 401;
+      throw new Error(await getApiErrorMessage(response, 'Server absensi menolak permintaan'));
+    }
+
+    attendanceCommitted = true;
+    const result: unknown = await response.json().catch(() => null);
+    if (
+      !result ||
+      typeof result !== 'object' ||
+      !('id' in result) ||
+      typeof result.id !== 'string' ||
+      !('employee_id' in result) ||
+      typeof result.employee_id !== 'string' ||
+      result.employee_id !== session.user.id ||
+      !('type' in result) ||
+      result.type !== (type === 'check-in' ? 'check_in' : 'check_out') ||
+      !('attendance_date' in result) ||
+      typeof result.attendance_date !== 'string' ||
+      !isValidAttendanceDate(result.attendance_date) ||
+      !('checked_at' in result) ||
+      typeof result.checked_at !== 'string' ||
+      !isValidTimestamp(result.checked_at) ||
+      !('photo_captured_at' in result) ||
+      typeof result.photo_captured_at !== 'string' ||
+      !isValidTimestamp(result.photo_captured_at) ||
+      !('latitude' in result) ||
+      typeof result.latitude !== 'number' ||
+      !Number.isFinite(result.latitude) ||
+      result.latitude < -90 ||
+      result.latitude > 90 ||
+      !('longitude' in result) ||
+      typeof result.longitude !== 'number' ||
+      !Number.isFinite(result.longitude) ||
+      result.longitude < -180 ||
+      result.longitude > 180 ||
+      !('gps_accuracy_m' in result) ||
+      typeof result.gps_accuracy_m !== 'number' ||
+      !Number.isFinite(result.gps_accuracy_m) ||
+      result.gps_accuracy_m <= 0 ||
+      !('distance_to_office_m' in result) ||
+      (result.distance_to_office_m !== null &&
+        (typeof result.distance_to_office_m !== 'number' ||
+          !Number.isFinite(result.distance_to_office_m))) ||
+      !('is_within_geofence' in result) ||
+      (result.is_within_geofence !== null && typeof result.is_within_geofence !== 'boolean') ||
+      !('office_id' in result) ||
+      (result.office_id !== null && typeof result.office_id !== 'string') ||
+      !('verification_status' in result) ||
+      result.verification_status !== 'verified'
+    ) {
+      throw new Error('Server belum mengembalikan absensi dengan status verified.');
+    }
+
+    return result as VerifiedAttendanceDB;
+  } catch (error) {
+    if (!attendanceCommitted) {
+      await cleanupUploadedPhoto(photoPath);
+    }
+    if (unauthorized) {
+      await signOutForInvalidSession('Sesi login tidak valid. Silakan masuk kembali.');
+    }
+    throw error;
+  }
 }
 
 export async function getAdminAttendancePhotos(limit = 50): Promise<AttendancePhotoEvidence[]> {

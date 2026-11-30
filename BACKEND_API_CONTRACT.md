@@ -1,6 +1,6 @@
 # GeoPulse Attendance API Contract
 
-The React/Vite client does not contain a Prisma client and does not write official attendance rows directly. Configure `VITE_ATTENDANCE_API_URL` to the separately hosted backend API. The API must validate every request independently; client-side geofence results are informational only.
+The React/Vite client does not contain a Prisma client and does not write official attendance rows directly. Configure `VITE_ATTENDANCE_API_URL` to the same Netlify site origin; the `/api/*` rewrite forwards requests to the Netlify Function. The API must validate every request independently; client-side geofence results are informational only.
 
 All protected endpoints require `Authorization: Bearer <Supabase access token>` and must validate the token with Supabase Auth. Do not expose `DATABASE_URL`, Prisma credentials, or a Supabase `service_role` key to the client.
 
@@ -31,37 +31,81 @@ Success response (`200`):
 This endpoint returns `404` when no active work location exists. Its result has
 no effect on attendance eligibility.
 
+## Direct Photo Upload
+
+`POST /api/attendance/photo-upload`
+
+Requires a verified bearer token and an active employee. It creates a unique
+object path bound to the authenticated employee; it does not upload an image or
+return a signed upload credential.
+
+Request:
+
+```json
+{ "type": "check_in" }
+```
+
+`type` must be `check_in` or `check_out`. The response is:
+
+```json
+{ "photo_path": "<employee-uuid>/<random-uuid>/check_in.jpg" }
+```
+
+The browser validates the confirmed selfie as JPEG and no larger than 5 MB, then
+uploads it directly to the private `attendance-photos` Supabase Storage bucket
+using the employee's existing Supabase session and `upsert: false`. Storage RLS
+checks the authenticated employee, active employee row, bucket, and object path.
+The public anon/publishable key is not privileged; no service-role key is used
+by the browser or required by this upload flow.
+
 ## Check In / Check Out
 
 `POST /api/attendance/check-in`
 
 `POST /api/attendance/check-out`
 
-Request body is `multipart/form-data`. The location fields remain unchanged and a
-confirmed `photo` part is required:
+Request body is JSON. The image binary must not be sent to this API:
 
 | Field | Value |
 |---|---|
-| `latitude` | GPS latitude |
-| `longitude` | GPS longitude |
-| `accuracy` | GPS accuracy in meters |
+| `latitude` | GPS latitude (number) |
+| `longitude` | GPS longitude (number) |
+| `accuracy` | GPS accuracy in meters (number) |
 | `timestamp` | ISO timestamp from the GPS reading |
-| `photo` | Confirmed JPEG selfie, maximum 5 MB |
+| `photo_path` | Path returned by `POST /api/attendance/photo-upload` |
 
 Older clients may send `workLocationId`; the API ignores it for attendance and
 does not require or save an office association.
 
-The photo must have a valid JPEG signature and is uploaded to the private
-`ATTENDANCE_PHOTO_BUCKET` before an attendance row is committed. A failed upload
-must fail the attendance request. The client timestamp is untrusted and must not
-determine the official attendance time. Use server time. The server must validate
-the authenticated employee, active account, coordinates, GPS accuracy policy,
+Example:
+
+```json
+{
+  "latitude": -6.2,
+  "longitude": 106.8,
+  "accuracy": 12,
+  "timestamp": "2026-10-19T02:00:00.000Z",
+  "photo_path": "<employee-uuid>/<random-uuid>/check_in.jpg"
+}
+```
+
+The API verifies that the path belongs to the authenticated employee and
+attendance type, and that the object exists in the configured private bucket
+with JPEG metadata and a size no greater than 5 MB. It never accepts a bucket
+name or employee ID from the client. The client timestamp is untrusted and does
+not determine official attendance time; the server uses its own clock. The
+server also validates the active employee, coordinates, GPS accuracy policy,
 attendance rules, duplicate check-in/out, and current attendance state. No office
 configuration or geofence membership is required. New attendance rows store the
 GPS evidence and leave `office_id`, `distance_to_office_m`, and
 `is_within_geofence` null.
-The JSON-only attendance request format is no longer accepted; deploy the updated
-client and API together so photo-less requests cannot create attendance.
+
+The API commits an attendance row only after the direct upload succeeds and is
+verified. If submission fails before commit, the API attempts to remove the
+unrecorded object with the employee's token. Storage RLS permits deletion only
+of that active employee's object when no attendance row references it. The
+browser also attempts cleanup after a failed submission; the policy prevents
+deleting evidence already referenced by a committed record.
 
 Successful response (`200` or `201`) must include the server-verified row:
 

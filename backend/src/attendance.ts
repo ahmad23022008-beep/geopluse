@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   attendance_type,
   Prisma,
@@ -24,7 +25,6 @@ export interface AttendancePhotoWrite {
   attendanceId: string;
   path: string;
   capturedAt: Date;
-  upload: () => Promise<void>;
 }
 
 async function withAuthenticatedTransaction<T>(
@@ -55,6 +55,18 @@ async function requireActiveEmployee(transaction: AttendanceTransaction, userId:
     throw new ApiError(403, 'employee_not_authorized', 'No active employee account is linked to this user.');
   }
   return employee;
+}
+
+export async function createAttendancePhotoPath(
+  prisma: PrismaClient,
+  userId: string,
+  authClaims: Record<string, unknown>,
+  type: 'check_in' | 'check_out'
+): Promise<string> {
+  return withAuthenticatedTransaction(prisma, userId, authClaims, async (transaction) => {
+    await requireActiveEmployee(transaction, userId);
+    return `${userId}/${randomUUID()}/${type}.jpg`;
+  });
 }
 
 export function calculateDistanceMeters(
@@ -231,11 +243,11 @@ export async function createAttendance(
         }
       }
 
-      try {
-        await photo.upload();
-      } catch (error) {
-        if (error instanceof ApiError) throw error;
-        throw new ApiError(502, 'photo_upload_failed', 'The attendance photo could not be uploaded.');
+      const existingPhoto = await transaction.attendance.findFirst({
+        where: { photo_path: photo.path },
+      });
+      if (existingPhoto) {
+        throw new ApiError(409, 'photo_already_used', 'This attendance photo has already been used.');
       }
 
       return transaction.attendance.create({
