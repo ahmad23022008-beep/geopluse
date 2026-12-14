@@ -142,9 +142,10 @@ Netlify build settings:
   transaction `SELECT 1` probes per warm function instance. No public
   diagnostic endpoint is exposed.
 - For Supabase's shared transaction pooler (`*.pooler.supabase.com:6543`), the
-  Netlify Prisma client ensures `pgbouncer=true` is present to disable prepared
-  statements. The configured URL is otherwise preserved; `DIRECT_URL` remains
-  reserved for Prisma CLI operations.
+  Netlify Prisma client enforces `pgbouncer=true`, `connection_limit=1`, and
+  `sslmode=require` to disable prepared statements, cap per-instance
+  connections, and require TLS. Explicit strict TLS modes are preserved.
+  `DIRECT_URL` remains reserved for Prisma CLI operations.
 
 Set function-scoped variables through the Netlify UI, CLI, or API (not in
 `netlify.toml`):

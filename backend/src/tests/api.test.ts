@@ -99,13 +99,28 @@ test('database diagnostics expose only a configured PostgreSQL host and port', (
   });
 
   const poolerUrl = new URL(getNetlifyDatabaseUrl(
-    'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=require&pgbouncer=false'
+    'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=prefer&pgbouncer=false&connection_limit=8'
   ));
   assert.equal(poolerUrl.searchParams.get('pgbouncer'), 'true');
   assert.equal(poolerUrl.searchParams.get('sslmode'), 'require');
+  assert.equal(poolerUrl.searchParams.get('connection_limit'), '1');
 
   const directUrl = getNetlifyDatabaseUrl('postgresql://db.example.com:5432/postgres');
   assert.equal(new URL(directUrl).searchParams.has('pgbouncer'), false);
+  assert.equal(new URL(directUrl).searchParams.has('connection_limit'), false);
+
+  const strictTlsUrl = new URL(getNetlifyDatabaseUrl(
+    'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=verify-full'
+  ));
+  assert.equal(strictTlsUrl.searchParams.get('sslmode'), 'verify-full');
+
+  const duplicateParamsUrl = new URL(getNetlifyDatabaseUrl(
+    'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=disable&sslmode=verify-full&pgbouncer=false&pgbouncer=false&connection_limit=8&connection_limit=4&application_name=geopulse'
+  ));
+  assert.deepEqual(duplicateParamsUrl.searchParams.getAll('sslmode'), ['verify-full']);
+  assert.deepEqual(duplicateParamsUrl.searchParams.getAll('pgbouncer'), ['true']);
+  assert.deepEqual(duplicateParamsUrl.searchParams.getAll('connection_limit'), ['1']);
+  assert.equal(duplicateParamsUrl.searchParams.get('application_name'), 'geopulse');
 });
 
 test('Prisma diagnostic probes distinguish connect, query, and transaction stages', async () => {

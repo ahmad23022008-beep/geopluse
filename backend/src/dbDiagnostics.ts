@@ -182,6 +182,11 @@ export function getNetlifyDatabaseUrl(rawUrl = process.env.DATABASE_URL): string
     url.port === '6543'
   ) {
     url.searchParams.set('pgbouncer', 'true');
+    url.searchParams.set('connection_limit', '1');
+    const tlsMode = url.searchParams.getAll('sslmode')
+      .map((mode) => mode.toLowerCase())
+      .find((mode) => mode === 'verify-ca' || mode === 'verify-full') ?? 'require';
+    url.searchParams.set('sslmode', tlsMode);
   }
   return url.toString();
 }
