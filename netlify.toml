@@ -9,7 +9,7 @@
 [functions]
   node_bundler = "esbuild"
   external_node_modules = ["express"]
-  included_files = ["backend/generated/prisma/libquery_engine-rhel-openssl-3.0.x.so.node"]
+  included_files = ["backend/netlify/libquery_engine-rhel-openssl-3.0.x.so.node"]
 
 [[redirects]]
   from = "/api/*"

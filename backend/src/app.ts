@@ -1,3 +1,4 @@
+
 import cors from 'cors';
 import express, { type ErrorRequestHandler } from 'express';
 import rateLimit from 'express-rate-limit';
@@ -17,6 +18,7 @@ import {
   serializeAttendance,
 } from './attendance.js';
 import { ApiError } from './errors.js';
+import { reportPrismaDatabaseFailure } from './dbDiagnostics.js';
 import type { AttendancePhotoStorage } from './photoStorage.js';
 
 export interface AppDependencies {
@@ -31,7 +33,7 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
   const authenticate = createAuthMiddleware(supabase);
 
   app.disable('x-powered-by');
-  if (config.trustProxyHops > 0) app.set('trust proxy', config.trustProxyHops);
+  app.set('trust proxy', config.trustProxyHops);
   app.use(helmet());
   app.use(cors({
     origin(origin, callback) {
@@ -52,26 +54,35 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     handler: (_request, response) => {
-      response.status(429).json({ error: 'rate_limited', message: 'Too many requests. Try again later.' });
+      response.status(429).json({
+        error: 'rate_limited',
+        message: 'Too many requests. Try again later.',
+      });
     },
   }));
 
   app.get('/api/health', (_request, response) => {
-    response.status(200).json({ status: 'ok', service: 'geopulse-attendance-api' });
+    response.status(200).json({
+      status: 'ok',
+      service: 'geopulse-attendance-api',
+    });
   });
 
   app.get('/api/work-locations/active', authenticate, async (request, response, next) => {
     try {
       const authRequest = request as AuthenticatedRequest;
+
       if (!authRequest.authUser || !authRequest.authClaims) {
         throw new ApiError(401, 'unauthorized', 'Authentication is required.');
       }
+
       const location = await getActiveWorkLocation(
         prisma,
         authRequest.authUser.id,
         authRequest.authClaims,
         config.maxGpsAccuracyMeters
       );
+
       response.status(200).json(location);
     } catch (error) {
       next(error);
@@ -81,6 +92,7 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
   app.post('/api/attendance/photo-upload', authenticate, async (request, response, next) => {
     try {
       const authRequest = request as AuthenticatedRequest;
+
       if (!authRequest.authUser || !authRequest.authClaims) {
         throw new ApiError(401, 'unauthorized', 'Authentication is required.');
       }
@@ -88,12 +100,14 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
       const { type } = z.object({
         type: z.enum(['check_in', 'check_out']),
       }).strict().parse(request.body);
+
       const photoPath = await createAttendancePhotoPath(
         prisma,
         authRequest.authUser.id,
         authRequest.authClaims,
         type
       );
+
       response.status(201).json({ photo_path: photoPath });
     } catch (error) {
       next(error);
@@ -108,23 +122,29 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
     const authRequest = request as AuthenticatedRequest;
     let cleanupPath: string | undefined;
     let attendanceCommitted = false;
+
     try {
       if (!authRequest.authUser || !authRequest.authClaims || !authRequest.accessToken) {
         throw new ApiError(401, 'unauthorized', 'Authentication is required.');
       }
 
       const body = request.body;
+
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         throw new ApiError(400, 'invalid_request', 'Request body is invalid.');
       }
+
       const photoPath = 'photo_path' in body && typeof body.photo_path === 'string'
         ? body.photo_path
         : null;
+
       if (!photoPath) {
         throw new ApiError(400, 'photo_required', 'A confirmed selfie photo reference is required.');
       }
+
       const photoPathParts = photoPath.split('/');
       const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
       if (
         photoPathParts.length !== 3 ||
         photoPathParts[0] !== authRequest.authUser.id ||
@@ -133,13 +153,17 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
       ) {
         throw new ApiError(400, 'invalid_photo_reference', 'Attendance photo reference is invalid.');
       }
+
       cleanupPath = photoPath;
+
       await photoStorage.verify(authRequest.accessToken, photoPath);
 
       const attendanceFields = { ...body };
       delete attendanceFields.photo_path;
+
       const payload = attendancePayloadSchema.parse(attendanceFields);
       const capturedAt = new Date();
+
       const row = await createAttendance(
         prisma,
         config,
@@ -153,8 +177,11 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
           capturedAt,
         }
       );
+
       attendanceCommitted = true;
+
       const result = serializeAttendance(row);
+
       if (
         result.verification_status !== 'verified' ||
         result.latitude === null ||
@@ -162,8 +189,13 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
         result.gps_accuracy_m === null ||
         !result.photo_captured_at
       ) {
-        throw new ApiError(500, 'attendance_verification_failed', 'Server could not verify the attendance record.');
+        throw new ApiError(
+          500,
+          'attendance_verification_failed',
+          'Server could not verify the attendance record.'
+        );
       }
+
       response.status(201).json(result);
     } catch (error) {
       if (cleanupPath && authRequest.accessToken && !attendanceCommitted) {
@@ -172,10 +204,13 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
         } catch (cleanupError) {
           console.error('Failed to clean up an unrecorded attendance photo', {
             path: cleanupPath,
-            error: cleanupError instanceof Error ? cleanupError.message : 'Unknown cleanup error',
+            error: cleanupError instanceof Error
+              ? cleanupError.message
+              : 'Unknown cleanup error',
           });
         }
       }
+
       next(error);
     }
   };
@@ -186,20 +221,27 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
   app.get('/api/attendance/history', authenticate, async (request, response, next) => {
     try {
       const authRequest = request as AuthenticatedRequest;
+
       if (!authRequest.authUser || !authRequest.authClaims || !authRequest.accessToken) {
         throw new ApiError(401, 'unauthorized', 'Authentication is required.');
       }
+
       const accessToken = authRequest.accessToken;
-      const requestedLimit = request.query.limit === undefined ? 30 : Number(request.query.limit);
+      const requestedLimit = request.query.limit === undefined
+        ? 30
+        : Number(request.query.limit);
+
       if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 100) {
         throw new ApiError(400, 'invalid_limit', 'History limit must be an integer between 1 and 100.');
       }
+
       const records = await getAttendanceHistory(
         prisma,
         authRequest.authUser.id,
         authRequest.authClaims,
         requestedLimit
       );
+
       const history = await Promise.all(records.map(async (row) => ({
         ...serializeAttendance(row),
         photo_url:
@@ -207,6 +249,7 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
             ? await photoStorage.createSignedUrl(accessToken, row.photo_path)
             : null,
       })));
+
       response.status(200).json(history);
     } catch (error) {
       next(error);
@@ -216,10 +259,15 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
   app.get('/api/admin/attendance-photos', authenticate, async (request, response, next) => {
     try {
       const authRequest = request as AuthenticatedRequest;
+
       if (!authRequest.authUser || !authRequest.authClaims || !authRequest.accessToken) {
         throw new ApiError(401, 'unauthorized', 'Authentication is required.');
       }
-      const requestedLimit = request.query.limit === undefined ? 50 : Number(request.query.limit);
+
+      const requestedLimit = request.query.limit === undefined
+        ? 50
+        : Number(request.query.limit);
+
       if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 100) {
         throw new ApiError(400, 'invalid_limit', 'Photo evidence limit must be an integer between 1 and 100.');
       }
@@ -230,15 +278,21 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
         authRequest.authClaims,
         requestedLimit
       );
+
       const evidence = await Promise.all(records.map(async (row) => {
         if (!row.photo_path || !row.photo_captured_at) {
           throw new ApiError(500, 'invalid_photo_record', 'Attendance photo metadata is incomplete.');
         }
+
         return {
           ...serializeAttendance(row),
-          photo_url: await photoStorage.createSignedUrl(authRequest.accessToken!, row.photo_path),
+          photo_url: await photoStorage.createSignedUrl(
+            authRequest.accessToken!,
+            row.photo_path
+          ),
         };
       }));
+
       response.status(200).json(evidence);
     } catch (error) {
       next(error);
@@ -254,8 +308,12 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
       next(error);
       return;
     }
+
     if (error instanceof ApiError) {
-      response.status(error.status).json({ error: error.code, message: error.message });
+      response.status(error.status).json({
+        error: error.code,
+        message: error.message,
+      });
       return;
     }
 
@@ -272,21 +330,41 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
     }
 
     if (error instanceof SyntaxError && 'body' in error) {
-      response.status(400).json({ error: 'invalid_json', message: 'Request body must be valid JSON.' });
+      response.status(400).json({
+        error: 'invalid_json',
+        message: 'Request body must be valid JSON.',
+      });
       return;
     }
 
     if (
-      error && typeof error === 'object' && 'type' in error &&
+      error &&
+      typeof error === 'object' &&
+      'type' in error &&
       error.type === 'entity.too.large'
     ) {
-      response.status(413).json({ error: 'payload_too_large', message: 'Request body exceeds the allowed size.' });
+      response.status(413).json({
+        error: 'payload_too_large',
+        message: 'Request body exceeds the allowed size.',
+      });
       return;
     }
 
-    if (config.nodeEnv !== 'test') console.error('Unhandled API error');
-    response.status(500).json({ error: 'internal_error', message: 'An internal server error occurred.' });
+    if (config.nodeEnv !== 'test') {
+      reportPrismaDatabaseFailure(error, 'request_handler');
+      if (!(error instanceof Error && error.name.startsWith('Prisma'))) {
+        console.error('Unhandled API error', {
+          name: error instanceof Error ? error.name : 'UnknownError',
+        });
+      }
+    }
+
+    response.status(500).json({
+      error: 'internal_error',
+      message: 'An internal server error occurred.',
+    });
   };
+
   app.use(errorHandler);
 
   return app;

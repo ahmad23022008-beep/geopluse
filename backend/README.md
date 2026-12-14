@@ -126,9 +126,23 @@ Netlify build settings:
 - Functions directory: `backend/netlify/functions`.
 - Node runtime: Node 22; the Prisma generator includes the
   `rhel-openssl-3.0.x` query engine target.
+- The backend build verifies and stages that generated Linux query engine at
+  `backend/netlify`, the runtime search location used by the bundled function;
+  `included_files` packages that exact file.
 - The `/api/*` rewrite forwards to the catch-all `api` function while retaining
   the `/api` route prefix expected by Express. The adapter strips the function
   invocation prefix; public URLs and response shapes remain unchanged.
+- The Netlify adapter uses the platform client-IP value for the request socket,
+  removes untrusted `X-Forwarded-For`, and disables Express proxy trust for
+  function requests. `TRUST_PROXY_HOPS` applies only to standalone hosting.
+- Function logs report whether `DATABASE_URL` is configured and its host/port,
+  without logging credentials or the full URL. When Prisma fails, internal logs
+  include a sanitized error and one DNS/TCP connectivity probe per warm
+  function instance; no public diagnostic endpoint is exposed.
+- For Supabase's shared transaction pooler (`*.pooler.supabase.com:6543`), the
+  Netlify Prisma client ensures `pgbouncer=true` is present to disable prepared
+  statements. The configured URL is otherwise preserved; `DIRECT_URL` remains
+  reserved for Prisma CLI operations.
 
 Set function-scoped variables through the Netlify UI, CLI, or API (not in
 `netlify.toml`):

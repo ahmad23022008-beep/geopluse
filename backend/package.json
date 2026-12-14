@@ -5,11 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "npm run prisma:generate && tsx watch src/server.ts",
-    "build": "npm run prisma:generate && tsc -p tsconfig.json",
+    "build": "npm run prisma:generate && npm run prisma:stage-netlify-engine && tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "test": "npm run prisma:generate && tsx --test src/tests/api.test.ts",
     "typecheck": "npm run prisma:generate && tsc --noEmit -p tsconfig.json",
-    "prisma:generate": "prisma generate --schema ../prisma/schema.prisma"
+    "prisma:generate": "prisma generate --schema ../prisma/schema.prisma",
+    "prisma:stage-netlify-engine": "node scripts/stage-netlify-engine.mjs"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",

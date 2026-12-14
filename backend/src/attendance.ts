@@ -6,6 +6,7 @@ import {
 } from '../generated/prisma/index.js';
 import type { PrismaClient } from '../generated/prisma/index.js';
 import { z } from 'zod';
+import { reportPrismaDatabaseFailure } from './dbDiagnostics.js';
 import { ApiError } from './errors.js';
 import type { ApiConfig } from './config.js';
 
@@ -33,20 +34,25 @@ async function withAuthenticatedTransaction<T>(
   authClaims: Record<string, unknown>,
   operation: (transaction: AttendanceTransaction) => Promise<T>
 ): Promise<T> {
-  return prisma.$transaction(async (transaction) => {
-    if (authClaims.sub !== userId || authClaims.role !== 'authenticated') {
-      throw new ApiError(401, 'invalid_token', 'Verified token claims do not match the authenticated user.');
-    }
-    const claims = JSON.stringify(authClaims);
-    await transaction.$executeRawUnsafe('SET LOCAL ROLE authenticated');
-    await transaction.$queryRaw(Prisma.sql`
-      SELECT set_config('request.jwt.claims', ${claims}, true)
-    `);
-    await transaction.$queryRaw(Prisma.sql`
-      SELECT set_config('request.jwt.claim.sub', ${userId}, true)
-    `);
-    return operation(transaction);
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+  try {
+    return await prisma.$transaction(async (transaction) => {
+      if (authClaims.sub !== userId || authClaims.role !== 'authenticated') {
+        throw new ApiError(401, 'invalid_token', 'Verified token claims do not match the authenticated user.');
+      }
+      const claims = JSON.stringify(authClaims);
+      await transaction.$executeRawUnsafe('SET LOCAL ROLE authenticated');
+      await transaction.$queryRaw(Prisma.sql`
+        SELECT set_config('request.jwt.claims', ${claims}, true)
+      `);
+      await transaction.$queryRaw(Prisma.sql`
+        SELECT set_config('request.jwt.claim.sub', ${userId}, true)
+      `);
+      return operation(transaction);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+  } catch (error) {
+    await reportPrismaDatabaseFailure(error, 'interactive_transaction');
+    throw error;
+  }
 }
 
 async function requireActiveEmployee(transaction: AttendanceTransaction, userId: string) {

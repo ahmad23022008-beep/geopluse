@@ -8,6 +8,7 @@ import type { PrismaClient } from '../../generated/prisma/index.js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createApp } from '../app.js';
 import { loadConfig, type ApiConfig } from '../config.js';
+import { getDatabaseTarget, getNetlifyDatabaseUrl } from '../dbDiagnostics.js';
 import { ApiError } from '../errors.js';
 import { createNetlifyHandler } from '../netlifyAdapter.js';
 
@@ -42,6 +43,38 @@ const testTokenAliases: Record<string, string> = {
   'auth-unavailable-token': testTokens.authUnavailable,
   'subject-mismatch-token': testTokens.subjectMismatch,
 };
+
+test('database diagnostics expose only a configured PostgreSQL host and port', () => {
+  assert.deepEqual(getDatabaseTarget({
+    DATABASE_URL: 'postgresql://aws-0-region.pooler.supabase.com:6543/postgres',
+  }), {
+    configured: true,
+    host: 'aws-0-region.pooler.supabase.com',
+    port: 6543,
+    pgbouncerEnabled: true,
+  });
+  assert.deepEqual(getDatabaseTarget({}), {
+    configured: false,
+    host: null,
+    port: null,
+    pgbouncerEnabled: false,
+  });
+  assert.deepEqual(getDatabaseTarget({ DATABASE_URL: 'not a URL' }), {
+    configured: true,
+    host: null,
+    port: null,
+    pgbouncerEnabled: false,
+  });
+
+  const poolerUrl = new URL(getNetlifyDatabaseUrl(
+    'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=require&pgbouncer=false'
+  ));
+  assert.equal(poolerUrl.searchParams.get('pgbouncer'), 'true');
+  assert.equal(poolerUrl.searchParams.get('sslmode'), 'require');
+
+  const directUrl = getNetlifyDatabaseUrl('postgresql://db.example.com:5432/postgres');
+  assert.equal(new URL(directUrl).searchParams.has('pgbouncer'), false);
+});
 
 interface StoredAttendance {
   id: string;
@@ -395,6 +428,49 @@ test('Netlify adapter initializes the Express API without starting a listener', 
     isBase64Encoded: false,
   }, {});
   assert.equal((historyResult as { statusCode: number }).statusCode, 401);
+});
+
+test('Netlify adapter uses the platform client IP and ignores forwarded-for input', async () => {
+  const database = new MemoryPrisma();
+  const handler = createNetlifyHandler({
+    prisma: database.client as PrismaClient,
+    supabase: { auth: { getUser: async () => ({ data: { user: null }, error: null }) } } as unknown as SupabaseClient,
+    config: { ...config, trustProxyHops: 3 },
+    photoStorage: {
+      verify: async () => undefined,
+      remove: async () => undefined,
+      createSignedUrl: async () => 'https://private.example/signed',
+    },
+  });
+  const makeEvent = (ip: string, forwardedFor: string) => ({
+    httpMethod: 'GET',
+    path: '/api/health',
+    requestContext: {},
+    headers: {
+      'x-nf-client-connection-ip': ip,
+      'x-forwarded-for': forwardedFor,
+    },
+    queryStringParameters: null,
+    multiValueQueryStringParameters: null,
+    body: null,
+    isBase64Encoded: false,
+  });
+
+  for (let request = 0; request < 120; request += 1) {
+    const response = await handler(makeEvent('203.0.113.10', `198.51.100.${request + 1}`), {});
+    assert.equal((response as { statusCode: number }).statusCode, 200);
+  }
+  const limited = await handler(makeEvent('203.0.113.10', '198.51.100.250'), {});
+  assert.equal((limited as { statusCode: number }).statusCode, 429);
+
+  const otherClient = await handler(makeEvent('203.0.113.11', '198.51.100.250'), {});
+  assert.equal((otherClient as { statusCode: number }).statusCode, 200);
+
+  const missingIp = await handler({
+    ...makeEvent('invalid', '198.51.100.250'),
+    headers: { 'x-forwarded-for': '198.51.100.250' },
+  }, {});
+  assert.equal((missingIp as { statusCode: number }).statusCode, 503);
 });
 
 test('missing and invalid bearer tokens are rejected', async () => {
