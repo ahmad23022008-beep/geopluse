@@ -32,25 +32,35 @@ async function withAuthenticatedTransaction<T>(
   prisma: PrismaClient,
   userId: string,
   authClaims: Record<string, unknown>,
+  operationName: string,
   operation: (transaction: AttendanceTransaction) => Promise<T>
 ): Promise<T> {
+  let transactionSubstage = 'transaction_start';
+
   try {
     return await prisma.$transaction(async (transaction) => {
       if (authClaims.sub !== userId || authClaims.role !== 'authenticated') {
         throw new ApiError(401, 'invalid_token', 'Verified token claims do not match the authenticated user.');
       }
       const claims = JSON.stringify(authClaims);
+      transactionSubstage = 'set_local_role';
       await transaction.$executeRawUnsafe('SET LOCAL ROLE authenticated');
+      transactionSubstage = 'set_jwt_claims';
       await transaction.$queryRaw(Prisma.sql`
         SELECT set_config('request.jwt.claims', ${claims}, true)
       `);
       await transaction.$queryRaw(Prisma.sql`
         SELECT set_config('request.jwt.claim.sub', ${userId}, true)
       `);
+      transactionSubstage = operationName;
       return operation(transaction);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   } catch (error) {
-    await reportPrismaDatabaseFailure(error, 'interactive_transaction');
+    await reportPrismaDatabaseFailure(error, {
+      stage: 'interactive_transaction',
+      operation: operationName,
+      transactionSubstage,
+    }, prisma);
     throw error;
   }
 }
@@ -69,7 +79,7 @@ export async function createAttendancePhotoPath(
   authClaims: Record<string, unknown>,
   type: 'check_in' | 'check_out'
 ): Promise<string> {
-  return withAuthenticatedTransaction(prisma, userId, authClaims, async (transaction) => {
+  return withAuthenticatedTransaction(prisma, userId, authClaims, 'photo_path_create', async (transaction) => {
     await requireActiveEmployee(transaction, userId);
     return `${userId}/${randomUUID()}/${type}.jpg`;
   });
@@ -149,7 +159,7 @@ export async function getActiveWorkLocation(
   authClaims: Record<string, unknown>,
   maxGpsAccuracyMeters: number
 ) {
-  return withAuthenticatedTransaction(prisma, userId, authClaims, async (transaction) => {
+  return withAuthenticatedTransaction(prisma, userId, authClaims, 'work_location_read', async (transaction) => {
     await requireActiveEmployee(transaction, userId);
     const offices = await transaction.offices.findMany({ where: { is_active: true } });
     if (offices.length === 0) {
@@ -198,7 +208,7 @@ export async function createAttendance(
   const attendanceDate = dateForTimeZone(now, config.attendanceTimeZone);
 
   try {
-    return await withAuthenticatedTransaction(prisma, userId, authClaims, async (transaction) => {
+    return await withAuthenticatedTransaction(prisma, userId, authClaims, 'attendance_write', async (transaction) => {
       // A transaction-scoped lock serializes attendance sequence changes without row updates.
       await transaction.$queryRaw(Prisma.sql`
         SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))
@@ -290,7 +300,7 @@ export async function getAttendancePhotoEvidence(
   authClaims: Record<string, unknown>,
   limit: number
 ): Promise<AttendanceRow[]> {
-  return withAuthenticatedTransaction(prisma, userId, authClaims, async (transaction) => {
+  return withAuthenticatedTransaction(prisma, userId, authClaims, 'photo_evidence_read', async (transaction) => {
     const employee = await requireActiveEmployee(transaction, userId);
     if (employee.role !== 'admin') {
       throw new ApiError(403, 'admin_required', 'Administrator access is required.');
@@ -310,7 +320,7 @@ export async function getAttendanceHistory(
   authClaims: Record<string, unknown>,
   limit: number
 ) {
-  return withAuthenticatedTransaction(prisma, userId, authClaims, async (transaction) => {
+  return withAuthenticatedTransaction(prisma, userId, authClaims, 'attendance_history_read', async (transaction) => {
     await requireActiveEmployee(transaction, userId);
     const records = await transaction.attendance.findMany({
       where: { employee_id: userId },

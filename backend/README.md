@@ -137,8 +137,10 @@ Netlify build settings:
   function requests. `TRUST_PROXY_HOPS` applies only to standalone hosting.
 - Function logs report whether `DATABASE_URL` is configured and its host/port,
   without logging credentials or the full URL. When Prisma fails, internal logs
-  include a sanitized error and one DNS/TCP connectivity probe per warm
-  function instance; no public diagnostic endpoint is exposed.
+  include sanitized connection metadata, a DNS/TCP connectivity probe, and
+  sequential Prisma `$connect()`, standalone `SELECT 1`, and interactive
+  transaction `SELECT 1` probes per warm function instance. No public
+  diagnostic endpoint is exposed.
 - For Supabase's shared transaction pooler (`*.pooler.supabase.com:6543`), the
   Netlify Prisma client ensures `pgbouncer=true` is present to disable prepared
   statements. The configured URL is otherwise preserved; `DIRECT_URL` remains

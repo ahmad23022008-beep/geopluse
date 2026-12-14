@@ -8,7 +8,14 @@ import type { PrismaClient } from '../../generated/prisma/index.js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createApp } from '../app.js';
 import { loadConfig, type ApiConfig } from '../config.js';
-import { getDatabaseTarget, getNetlifyDatabaseUrl } from '../dbDiagnostics.js';
+import {
+  getDatabaseTarget,
+  getNetlifyDatabaseUrl,
+  runPrismaConnectivityProbes,
+  sanitizePrismaError,
+  type PrismaProbeClient,
+  type PrismaProbeTransaction,
+} from '../dbDiagnostics.js';
 import { ApiError } from '../errors.js';
 import { createNetlifyHandler } from '../netlifyAdapter.js';
 
@@ -46,24 +53,49 @@ const testTokenAliases: Record<string, string> = {
 
 test('database diagnostics expose only a configured PostgreSQL host and port', () => {
   assert.deepEqual(getDatabaseTarget({
-    DATABASE_URL: 'postgresql://aws-0-region.pooler.supabase.com:6543/postgres',
+    DATABASE_URL: 'postgresql://role.projectref@aws-0-region.pooler.supabase.com:6543/postgres?sslmode=require&pgbouncer=false&connect_timeout=8&connection_limit=1&pool_timeout=10',
+    SUPABASE_URL: 'https://projectref.supabase.co',
   }), {
     configured: true,
     host: 'aws-0-region.pooler.supabase.com',
     port: 6543,
     pgbouncerEnabled: true,
+    usernameConfigured: true,
+    passwordConfigured: false,
+    credentialsEncodingValid: null,
+    poolerUsernameMatchesProject: true,
+    tlsMode: 'require',
+    connectTimeoutSeconds: 8,
+    connectionLimit: 1,
+    poolTimeoutSeconds: 10,
   });
   assert.deepEqual(getDatabaseTarget({}), {
     configured: false,
     host: null,
     port: null,
     pgbouncerEnabled: false,
+    usernameConfigured: false,
+    passwordConfigured: false,
+    credentialsEncodingValid: null,
+    poolerUsernameMatchesProject: null,
+    tlsMode: 'unknown',
+    connectTimeoutSeconds: null,
+    connectionLimit: null,
+    poolTimeoutSeconds: null,
   });
   assert.deepEqual(getDatabaseTarget({ DATABASE_URL: 'not a URL' }), {
     configured: true,
     host: null,
     port: null,
     pgbouncerEnabled: false,
+    usernameConfigured: false,
+    passwordConfigured: false,
+    credentialsEncodingValid: null,
+    poolerUsernameMatchesProject: null,
+    tlsMode: 'unknown',
+    connectTimeoutSeconds: null,
+    connectionLimit: null,
+    poolTimeoutSeconds: null,
   });
 
   const poolerUrl = new URL(getNetlifyDatabaseUrl(
@@ -74,6 +106,82 @@ test('database diagnostics expose only a configured PostgreSQL host and port', (
 
   const directUrl = getNetlifyDatabaseUrl('postgresql://db.example.com:5432/postgres');
   assert.equal(new URL(directUrl).searchParams.has('pgbouncer'), false);
+});
+
+test('Prisma diagnostic probes distinguish connect, query, and transaction stages', async () => {
+  const calls: string[] = [];
+  const transaction = {
+    async $queryRaw<T>() {
+      calls.push('transaction_select_1');
+      return [] as T;
+    },
+  };
+  const prisma: PrismaProbeClient = {
+    async $connect() {
+      calls.push('connect');
+    },
+    async $queryRaw<T>() {
+      calls.push('select_1');
+      return [] as T;
+    },
+    async $transaction<T>(
+      operation: (transaction: PrismaProbeTransaction) => Promise<T>,
+      options: { maxWait: number; timeout: number }
+    ) {
+      assert.deepEqual(options, { maxWait: 3000, timeout: 3000 });
+      calls.push('transaction_start');
+      return operation(transaction);
+    },
+  };
+
+  const results = await runPrismaConnectivityProbes(prisma);
+
+  assert.deepEqual(results.map(({ stage, result }) => [stage, result]), [
+    ['prisma_connect', 'passed'],
+    ['select_1', 'passed'],
+    ['interactive_transaction_select_1', 'passed'],
+  ]);
+  assert.deepEqual(calls, ['connect', 'select_1', 'transaction_start', 'transaction_select_1']);
+});
+
+test('Prisma diagnostic probes stop after a failed standalone SELECT', async () => {
+  const calls: string[] = [];
+  const prisma: PrismaProbeClient = {
+    async $connect() {
+      calls.push('connect');
+    },
+    async $queryRaw<T>() {
+      calls.push('select_1');
+      throw new Error('test query failure');
+    },
+    async $transaction<T>() {
+      calls.push('transaction_start');
+      throw new Error('transaction probe should not run');
+    },
+  };
+
+  const results = await runPrismaConnectivityProbes(prisma);
+
+  assert.deepEqual(results.map(({ stage, result }) => [stage, result]), [
+    ['prisma_connect', 'passed'],
+    ['select_1', 'failed'],
+  ]);
+  assert.deepEqual(calls, ['connect', 'select_1']);
+});
+
+test('Prisma diagnostics redact connection URLs and bearer tokens from errors', () => {
+  const token = 'sample-token-value';
+  const error = new Error(
+    `Connection failed for postgresql://db.example.com/postgres; Bearer ${token}`
+  );
+  error.name = 'PrismaClientInitializationError';
+
+  const details = sanitizePrismaError(error);
+
+  assert.equal(details.name, 'PrismaClientInitializationError');
+  assert.doesNotMatch(JSON.stringify(details), /sample-token-value|postgresql:\/\//);
+  assert.match(details.message, /\[redacted database URL\]/);
+  assert.match(details.message, /Bearer \[redacted token\]/);
 });
 
 interface StoredAttendance {
