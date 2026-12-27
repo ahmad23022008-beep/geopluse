@@ -136,16 +136,15 @@ Netlify build settings:
   removes untrusted `X-Forwarded-For`, and disables Express proxy trust for
   function requests. `TRUST_PROXY_HOPS` applies only to standalone hosting.
 - Function logs report whether `DATABASE_URL` is configured and its host/port,
-  without logging credentials or the full URL. When Prisma fails, internal logs
-  include sanitized connection metadata, a DNS/TCP connectivity probe, and
-  sequential Prisma `$connect()`, standalone `SELECT 1`, and interactive
-  transaction `SELECT 1` probes per warm function instance. No public
-  diagnostic endpoint is exposed.
+  without logging credentials or the full URL. Prisma failures are logged with
+  sanitized error details; the handler does not issue extra database probes
+  after a failure.
 - For Supabase's shared transaction pooler (`*.pooler.supabase.com:6543`), the
   Netlify Prisma client enforces `pgbouncer=true`, `connection_limit=1`, and
-  `sslmode=require` to disable prepared statements, cap per-instance
-  connections, and require TLS. Explicit strict TLS modes are preserved.
-  `DIRECT_URL` remains reserved for Prisma CLI operations.
+  `connect_timeout=15` and `sslmode=require` to disable prepared statements,
+  cap per-instance connections, allow more time for connection establishment,
+  and require TLS. Explicit strict TLS modes are preserved. `DIRECT_URL` remains
+  reserved for Prisma CLI operations.
 
 Set function-scoped variables through the Netlify UI, CLI, or API (not in
 `netlify.toml`):
@@ -173,8 +172,10 @@ Frontend build variables:
 
 - `VITE_SUPABASE_URL`
 - `VITE_SUPABASE_ANON_KEY`
-- `VITE_ATTENDANCE_API_URL`, set to the same Netlify site origin (without an
-  `/api` suffix), then rebuild the frontend.
+- `VITE_ATTENDANCE_API_URL` is optional when the frontend and API share the
+  same HTTPS Netlify site; the frontend then uses its current origin. Set it
+  to the API origin (without an `/api` suffix) for local development or when
+  the frontend and API are hosted separately, then rebuild the frontend.
 
 Before deploying, review and apply the two Storage/photo migrations above in the
 target Supabase project. Confirm the bucket is private, has a 5 MB limit and

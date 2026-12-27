@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { getAttendanceApiBaseUrl } from './attendanceApiUrl';
 
 export interface WorkLocation {
   id: string;
@@ -23,7 +24,7 @@ function isValidCoordinate(latitude: number, longitude: number): boolean {
 }
 
 export async function getActiveWorkLocation(): Promise<WorkLocation | null> {
-  const apiUrl = import.meta.env.VITE_ATTENDANCE_API_URL?.replace(/\/+$/, '');
+  const apiUrl = getAttendanceApiBaseUrl();
   if (!apiUrl) {
     throw new Error('Backend lokasi kerja belum dikonfigurasi.');
   }

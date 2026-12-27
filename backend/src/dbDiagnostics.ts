@@ -1,7 +1,3 @@
-import { lookup } from 'node:dns/promises';
-import { createConnection } from 'node:net';
-import { Prisma, type PrismaClient } from '../generated/prisma/index.js';
-
 interface DatabaseTarget {
   configured: boolean;
   host: string | null;
@@ -17,30 +13,6 @@ interface DatabaseTarget {
   poolTimeoutSeconds: number | 'invalid' | null;
 }
 
-interface DatabaseAddress {
-  address: string;
-  family: number;
-}
-
-export interface PrismaProbeClient {
-  $connect(): Promise<void>;
-  $queryRaw<T = unknown>(query: Prisma.Sql): Promise<T>;
-  $transaction<T>(
-    operation: (transaction: PrismaProbeTransaction) => Promise<T>,
-    options: { maxWait: number; timeout: number }
-  ): Promise<T>;
-}
-
-export interface PrismaProbeTransaction {
-  $queryRaw<T = unknown>(query: Prisma.Sql): Promise<T>;
-}
-
-export interface PrismaProbeResult {
-  stage: 'prisma_connect' | 'select_1' | 'interactive_transaction_select_1';
-  result: 'passed' | 'failed';
-  error?: unknown;
-}
-
 interface SanitizedPrismaError {
   name: string;
   code?: string;
@@ -54,7 +26,6 @@ interface PrismaFailureContext {
 }
 
 const reportedErrors = new WeakSet<object>();
-let connectivityProbe: Promise<void> | undefined;
 
 export function getDatabaseTarget(env: NodeJS.ProcessEnv = process.env): DatabaseTarget {
   const rawUrl = env.DATABASE_URL;
@@ -183,6 +154,7 @@ export function getNetlifyDatabaseUrl(rawUrl = process.env.DATABASE_URL): string
   ) {
     url.searchParams.set('pgbouncer', 'true');
     url.searchParams.set('connection_limit', '1');
+    url.searchParams.set('connect_timeout', '15');
     const tlsMode = url.searchParams.getAll('sslmode')
       .map((mode) => mode.toLowerCase())
       .find((mode) => mode === 'verify-ca' || mode === 'verify-full') ?? 'require';
@@ -192,7 +164,17 @@ export function getNetlifyDatabaseUrl(rawUrl = process.env.DATABASE_URL): string
 }
 
 export function logDatabaseRuntimeConfiguration(env: NodeJS.ProcessEnv = process.env): void {
-  const target = getDatabaseTarget(env);
+  let target = getDatabaseTarget(env);
+  if (env.DATABASE_URL) {
+    try {
+      target = getDatabaseTarget({
+        ...env,
+        DATABASE_URL: getNetlifyDatabaseUrl(env.DATABASE_URL),
+      });
+    } catch {
+      // Keep the safe, raw-URL parse result when the runtime URL is invalid.
+    }
+  }
   console.info('Database runtime configuration', {
     databaseUrlAvailable: target.configured,
     host: target.host,
@@ -209,11 +191,10 @@ export function logDatabaseRuntimeConfiguration(env: NodeJS.ProcessEnv = process
   });
 }
 
-export async function reportPrismaDatabaseFailure(
+export function reportPrismaDatabaseFailure(
   error: unknown,
-  context: PrismaFailureContext,
-  prisma: PrismaProbeClient
-): Promise<void> {
+  context: PrismaFailureContext
+): void {
   if (!isPrismaError(error)) return;
   if (reportedErrors.has(error)) return;
   reportedErrors.add(error);
@@ -228,58 +209,6 @@ export async function reportPrismaDatabaseFailure(
     error: sanitizePrismaError(error),
   });
 
-  if (!connectivityProbe) {
-    connectivityProbe = probeDatabaseConnectivity(target, prisma).catch((diagnosticError) => {
-      console.error('Database connectivity diagnostics failed', {
-        stage: 'diagnostic_probe',
-        error: sanitizePrismaError(diagnosticError),
-      });
-    });
-  }
-  await connectivityProbe;
-}
-
-export async function runPrismaConnectivityProbes(
-  prisma: PrismaProbeClient
-): Promise<PrismaProbeResult[]> {
-  const results: PrismaProbeResult[] = [];
-
-  const connectResult = await runPrismaProbe('prisma_connect', () => prisma.$connect());
-  results.push(connectResult);
-  if (connectResult.result === 'failed') return results;
-
-  const selectResult = await runPrismaProbe(
-    'select_1',
-    async () => { await prisma.$queryRaw(Prisma.sql`SELECT 1`); }
-  );
-  results.push(selectResult);
-  if (selectResult.result === 'failed') return results;
-
-  const transactionResult = await runPrismaProbe(
-    'interactive_transaction_select_1',
-    async () => {
-      await prisma.$transaction(
-        async (transaction) => {
-          await transaction.$queryRaw(Prisma.sql`SELECT 1`);
-        },
-        { maxWait: 3000, timeout: 3000 }
-      );
-    }
-  );
-  results.push(transactionResult);
-  return results;
-}
-
-async function runPrismaProbe(
-  stage: PrismaProbeResult['stage'],
-  operation: () => Promise<unknown>
-): Promise<PrismaProbeResult> {
-  try {
-    await operation();
-    return { stage, result: 'passed' };
-  } catch (error) {
-    return { stage, result: 'failed', error };
-  }
 }
 
 function isPrismaError(error: unknown): error is Error {
@@ -333,133 +262,4 @@ function sanitizeMessage(message: string): string {
       /\b(password|passwd|pwd|token|secret|api[_-]?key)\s*[:=]\s*(['"]?)[^\s,;'"`]+/gi,
       '$1=[redacted]'
     );
-}
-
-async function probeDatabaseConnectivity(
-  target: DatabaseTarget,
-  prisma: PrismaProbeClient
-): Promise<void> {
-  await probeNetworkConnectivity(target);
-
-  const results = await runPrismaConnectivityProbes(prisma);
-  for (const result of results) {
-    const details = {
-      stage: result.stage,
-      result: result.result,
-      ...(result.error ? { error: sanitizePrismaError(result.error) } : {}),
-    };
-    const log = result.result === 'passed' ? console.info : console.error;
-    log('Prisma diagnostic probe completed', details);
-  }
-}
-
-async function probeNetworkConnectivity(target: DatabaseTarget): Promise<void> {
-  const host = target.host;
-  const port = target.port;
-  if (!host || port === null) {
-    console.error('Database connectivity diagnostics unavailable', {
-      stage: 'endpoint_parse',
-      databaseUrlAvailable: target.configured,
-    });
-    return;
-  }
-
-  let addresses: DatabaseAddress[];
-  try {
-    addresses = await lookupWithTimeout(host);
-    console.info('Database DNS lookup completed', {
-      stage: 'dns_lookup',
-      host,
-      addresses,
-    });
-  } catch (error) {
-    console.error('Database DNS lookup failed', {
-      stage: 'dns_lookup',
-      host,
-      code: getNetworkErrorCode(error),
-    });
-    return;
-  }
-
-  if (addresses.length === 0) {
-    console.error('Database DNS lookup returned no addresses', {
-      stage: 'dns_lookup',
-      host,
-    });
-    return;
-  }
-
-  const tcpResults = await Promise.all(addresses.map(async (address) => ({
-    address: address.address,
-    ...(await testTcpConnection(address, port)),
-  })));
-  const connected = tcpResults.some((result) => result.connected);
-  const log = connected ? console.info : console.error;
-  log('Database TCP connection test completed', {
-    stage: 'tcp_connect',
-    host,
-    port,
-    result: connected ? 'connected' : 'failed',
-    addresses: tcpResults,
-  });
-}
-
-function lookupWithTimeout(host: string): Promise<DatabaseAddress[]> {
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      const error = new Error('DNS lookup timed out') as NodeJS.ErrnoException;
-      error.code = 'ETIMEDOUT';
-      reject(error);
-    }, 2000);
-
-    lookup(host, { all: true, verbatim: true }).then(
-      (addresses) => {
-        clearTimeout(timeout);
-        resolve(addresses);
-      },
-      (error: NodeJS.ErrnoException) => {
-        clearTimeout(timeout);
-        reject(error);
-      }
-    );
-  });
-}
-
-function testTcpConnection(
-  address: DatabaseAddress,
-  port: number
-): Promise<{ connected: boolean; code?: string }> {
-  return new Promise((resolve) => {
-    const socket = createConnection({
-      host: address.address,
-      port,
-      family: address.family,
-    });
-    let completed = false;
-
-    const finish = (result: { connected: boolean; code?: string }) => {
-      if (completed) return;
-      completed = true;
-      socket.destroy();
-      resolve(result);
-    };
-
-    socket.setTimeout(3000, () => finish({ connected: false, code: 'ETIMEDOUT' }));
-    socket.once('connect', () => finish({ connected: true }));
-    socket.once('error', (error: NodeJS.ErrnoException) => {
-      finish({ connected: false, code: error.code ?? 'UNKNOWN' });
-    });
-  });
-}
-
-function getNetworkErrorCode(error: unknown): string {
-  if (
-    error &&
-    typeof error === 'object' &&
-    'code' in error &&
-    typeof error.code === 'string'
-  ) {
-    return error.code;
-  }
-  return 'UNKNOWN';
 }

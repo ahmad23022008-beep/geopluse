@@ -56,11 +56,11 @@ async function withAuthenticatedTransaction<T>(
       return operation(transaction);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   } catch (error) {
-    await reportPrismaDatabaseFailure(error, {
+    reportPrismaDatabaseFailure(error, {
       stage: 'interactive_transaction',
       operation: operationName,
       transactionSubstage,
-    }, prisma);
+    });
     throw error;
   }
 }
@@ -210,7 +210,7 @@ export async function createAttendance(
   try {
     return await withAuthenticatedTransaction(prisma, userId, authClaims, 'attendance_write', async (transaction) => {
       // A transaction-scoped lock serializes attendance sequence changes without row updates.
-      await transaction.$queryRaw(Prisma.sql`
+      await transaction.$executeRaw(Prisma.sql`
         SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))
       `);
 

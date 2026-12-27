@@ -1,6 +1,6 @@
 # GeoPulse Attendance API Contract
 
-The React/Vite client does not contain a Prisma client and does not write official attendance rows directly. Configure `VITE_ATTENDANCE_API_URL` to the same Netlify site origin; the `/api/*` rewrite forwards requests to the Netlify Function. The API must validate every request independently; client-side geofence results are informational only.
+The React/Vite client does not contain a Prisma client and does not write official attendance rows directly. When hosted on the same HTTPS Netlify site as the API, it uses the current site origin by default. Set `VITE_ATTENDANCE_API_URL` when the frontend and API are hosted separately or when using local development; the `/api/*` rewrite forwards requests to the Netlify Function. The API must validate every request independently; client-side geofence results are informational only.
 
 All protected endpoints require `Authorization: Bearer <Supabase access token>` and must validate the token with Supabase Auth. Do not expose `DATABASE_URL`, Prisma credentials, or a Supabase `service_role` key to the client.
 

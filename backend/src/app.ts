@@ -351,7 +351,7 @@ export function createApp({ prisma, supabase, config, photoStorage }: AppDepende
     }
 
     if (config.nodeEnv !== 'test') {
-      void reportPrismaDatabaseFailure(error, { stage: 'request_handler' }, prisma);
+      reportPrismaDatabaseFailure(error, { stage: 'request_handler' });
       if (!(error instanceof Error && error.name.startsWith('Prisma'))) {
         console.error('Unhandled API error', {
           name: error instanceof Error ? error.name : 'UnknownError',

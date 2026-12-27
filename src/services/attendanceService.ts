@@ -1,6 +1,7 @@
 // src/services/attendanceService.ts
 import { supabase } from '../lib/supabase';
 import { calculateDistanceMeters } from '../utils/calculateDistanceMeters';
+import { getAttendanceApiBaseUrl } from './attendanceApiUrl';
 
 // =====================================================
 // TYPES — sesuai struktur tabel Supabase kamu
@@ -143,7 +144,7 @@ export async function getEmployeeProfile(): Promise<EmployeeDB | null> {
 export async function getAttendanceHistory(
   limit = 30
 ): Promise<AttendanceDB[]> {
-  const apiUrl = import.meta.env.VITE_ATTENDANCE_API_URL?.replace(/\/+$/, '');
+  const apiUrl = getAttendanceApiBaseUrl();
   if (!apiUrl) {
     throw new Error('Layanan riwayat absensi backend belum dikonfigurasi.');
   }
@@ -273,7 +274,7 @@ export async function submitAttendance(
   location: AttendanceLocationPayload,
   photo: Blob
 ): Promise<VerifiedAttendanceDB> {
-  const apiUrl = import.meta.env.VITE_ATTENDANCE_API_URL?.replace(/\/+$/, '');
+  const apiUrl = getAttendanceApiBaseUrl();
   if (!apiUrl) {
     throw new Error('Layanan absensi backend belum dikonfigurasi. Check-in tidak dikirim.');
   }
@@ -420,7 +421,7 @@ export async function submitAttendance(
 }
 
 export async function getAdminAttendancePhotos(limit = 50): Promise<AttendancePhotoEvidence[]> {
-  const apiUrl = import.meta.env.VITE_ATTENDANCE_API_URL?.replace(/\/+$/, '');
+  const apiUrl = getAttendanceApiBaseUrl();
   if (!apiUrl) {
     throw new Error('Layanan bukti foto backend belum dikonfigurasi.');
   }

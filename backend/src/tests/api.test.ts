@@ -11,13 +11,11 @@ import { loadConfig, type ApiConfig } from '../config.js';
 import {
   getDatabaseTarget,
   getNetlifyDatabaseUrl,
-  runPrismaConnectivityProbes,
   sanitizePrismaError,
-  type PrismaProbeClient,
-  type PrismaProbeTransaction,
 } from '../dbDiagnostics.js';
 import { ApiError } from '../errors.js';
 import { createNetlifyHandler } from '../netlifyAdapter.js';
+import { createNetlifyPrismaClient } from '../netlifyPrisma.js';
 
 const employeeId = '00000000-0000-4000-8000-000000000001';
 const otherEmployeeId = '00000000-0000-4000-8000-000000000002';
@@ -104,10 +102,17 @@ test('database diagnostics expose only a configured PostgreSQL host and port', (
   assert.equal(poolerUrl.searchParams.get('pgbouncer'), 'true');
   assert.equal(poolerUrl.searchParams.get('sslmode'), 'require');
   assert.equal(poolerUrl.searchParams.get('connection_limit'), '1');
+  assert.equal(poolerUrl.searchParams.get('connect_timeout'), '15');
 
   const directUrl = getNetlifyDatabaseUrl('postgresql://db.example.com:5432/postgres');
   assert.equal(new URL(directUrl).searchParams.has('pgbouncer'), false);
   assert.equal(new URL(directUrl).searchParams.has('connection_limit'), false);
+  assert.equal(new URL(directUrl).searchParams.has('connect_timeout'), false);
+
+  const sessionPoolerUrl = new URL(getNetlifyDatabaseUrl(
+    'postgresql://aws-0-region.pooler.supabase.com:5432/postgres'
+  ));
+  assert.equal(sessionPoolerUrl.searchParams.has('connect_timeout'), false);
 
   const strictTlsUrl = new URL(getNetlifyDatabaseUrl(
     'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=verify-full'
@@ -115,73 +120,30 @@ test('database diagnostics expose only a configured PostgreSQL host and port', (
   assert.equal(strictTlsUrl.searchParams.get('sslmode'), 'verify-full');
 
   const duplicateParamsUrl = new URL(getNetlifyDatabaseUrl(
-    'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=disable&sslmode=verify-full&pgbouncer=false&pgbouncer=false&connection_limit=8&connection_limit=4&application_name=geopulse'
+    'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=disable&sslmode=verify-full&pgbouncer=false&pgbouncer=false&connection_limit=8&connection_limit=4&connect_timeout=4&application_name=geopulse'
   ));
   assert.deepEqual(duplicateParamsUrl.searchParams.getAll('sslmode'), ['verify-full']);
   assert.deepEqual(duplicateParamsUrl.searchParams.getAll('pgbouncer'), ['true']);
   assert.deepEqual(duplicateParamsUrl.searchParams.getAll('connection_limit'), ['1']);
+  assert.deepEqual(duplicateParamsUrl.searchParams.getAll('connect_timeout'), ['15']);
   assert.equal(duplicateParamsUrl.searchParams.get('application_name'), 'geopulse');
 });
 
-test('Prisma diagnostic probes distinguish connect, query, and transaction stages', async () => {
-  const calls: string[] = [];
-  const transaction = {
-    async $queryRaw<T>() {
-      calls.push('transaction_select_1');
-      return [] as T;
-    },
-  };
-  const prisma: PrismaProbeClient = {
-    async $connect() {
-      calls.push('connect');
-    },
-    async $queryRaw<T>() {
-      calls.push('select_1');
-      return [] as T;
-    },
-    async $transaction<T>(
-      operation: (transaction: PrismaProbeTransaction) => Promise<T>,
-      options: { maxWait: number; timeout: number }
-    ) {
-      assert.deepEqual(options, { maxWait: 3000, timeout: 3000 });
-      calls.push('transaction_start');
-      return operation(transaction);
-    },
-  };
+test('Netlify Prisma client receives the normalized datasource URL', async () => {
+  const rawUrl = 'postgresql://aws-0-region.pooler.supabase.com:6543/postgres?sslmode=prefer&pgbouncer=false&connection_limit=8';
+  const prisma = createNetlifyPrismaClient(rawUrl);
 
-  const results = await runPrismaConnectivityProbes(prisma);
-
-  assert.deepEqual(results.map(({ stage, result }) => [stage, result]), [
-    ['prisma_connect', 'passed'],
-    ['select_1', 'passed'],
-    ['interactive_transaction_select_1', 'passed'],
-  ]);
-  assert.deepEqual(calls, ['connect', 'select_1', 'transaction_start', 'transaction_select_1']);
-});
-
-test('Prisma diagnostic probes stop after a failed standalone SELECT', async () => {
-  const calls: string[] = [];
-  const prisma: PrismaProbeClient = {
-    async $connect() {
-      calls.push('connect');
-    },
-    async $queryRaw<T>() {
-      calls.push('select_1');
-      throw new Error('test query failure');
-    },
-    async $transaction<T>() {
-      calls.push('transaction_start');
-      throw new Error('transaction probe should not run');
-    },
-  };
-
-  const results = await runPrismaConnectivityProbes(prisma);
-
-  assert.deepEqual(results.map(({ stage, result }) => [stage, result]), [
-    ['prisma_connect', 'passed'],
-    ['select_1', 'failed'],
-  ]);
-  assert.deepEqual(calls, ['connect', 'select_1']);
+  try {
+    const engineConfig = Reflect.get(prisma, '_engineConfig');
+    const datasourceOverrides = engineConfig && Reflect.get(engineConfig, 'overrideDatasources');
+    const databaseOverride = datasourceOverrides && Reflect.get(datasourceOverrides, 'db');
+    assert.equal(
+      databaseOverride && Reflect.get(databaseOverride, 'url'),
+      getNetlifyDatabaseUrl(rawUrl)
+    );
+  } finally {
+    await prisma.$disconnect();
+  }
 });
 
 test('Prisma diagnostics redact connection URLs and bearer tokens from errors', () => {
@@ -242,6 +204,7 @@ class MemoryPrisma {
   failAttendanceCreate = false;
   roleSetupCount = 0;
   jwtClaimSetupCount = 0;
+  attendanceLockCount = 0;
   failAttendanceReads = false;
   private transactionTail: Promise<void> = Promise.resolve();
   readonly client: object;
@@ -331,6 +294,10 @@ class MemoryPrisma {
       $executeRawUnsafe: async (query: string) => {
         if (query === 'SET LOCAL ROLE authenticated') this.roleSetupCount += 1;
         return 0;
+      },
+      $executeRaw: async (query: { sql?: string }) => {
+        if (query.sql?.includes('pg_advisory_xact_lock')) this.attendanceLockCount += 1;
+        return 1;
       },
       $queryRaw: async (query: { sql?: string }) => {
         if (query.sql?.includes("set_config('request.jwt.claims'")) this.jwtClaimSetupCount += 1;
@@ -740,11 +707,12 @@ test('GPS accuracy policy is enforced without applying an office radius', async 
 });
 
 test('check-in and check-out succeed with server time and verified response', async () => {
-  await withApi(async (baseUrl) => {
+  await withApi(async (baseUrl, database) => {
     const checkIn = await callApi(baseUrl, '/api/attendance/check-in', {
       token: 'valid-token', method: 'POST', body: validPayload,
     });
     assert.equal(checkIn.status, 201);
+    assert.equal(database.attendanceLockCount, 1);
     const checkInRow = await checkIn.json();
     assert.equal(checkInRow.employee_id, employeeId);
     assert.equal(checkInRow.type, 'check_in');
@@ -767,6 +735,7 @@ test('check-in and check-out succeed with server time and verified response', as
       token: 'valid-token', method: 'POST', body: validPayload,
     });
     assert.equal(checkOut.status, 201);
+    assert.equal(database.attendanceLockCount, 2);
     const checkOutRow = await checkOut.json();
     assert.equal(checkOutRow.type, 'check_out');
     assert.equal(checkOutRow.verification_status, 'verified');
