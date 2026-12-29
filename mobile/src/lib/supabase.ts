@@ -1,33 +1,4 @@
-import 'react-native-url-polyfill/auto';
+const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL || 'https://mjjilkamjnjzlmhzdjgj.supabase.co';
+const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1qamlsa2Ftam5qemxtaHpkamdqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE0NSExNDAsImV4cCI6MjEwNzAyNzE0MH0.2-qn0K_ecwXhCZuMj20zBp6xnpFd1ANY_vtS0ubea24';
 
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { createClient } from '@supabase/supabase-js';
-import { Platform } from 'react-native';
-
-const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
-const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
-
-if (!supabaseUrl || !supabaseAnonKey) {
-  throw new Error(
-    'Set EXPO_PUBLIC_SUPABASE_URL and EXPO_PUBLIC_SUPABASE_ANON_KEY in mobile/.env before starting the app.'
-  );
-}
-
-const isNativeRuntime = Platform.OS === 'android' || Platform.OS === 'ios';
-const isServerRuntime = typeof window === 'undefined' && !isNativeRuntime;
-
-const serverStorage = {
-  getItem: () => Promise.resolve(null),
-  setItem: () => Promise.resolve(),
-  removeItem: () => Promise.resolve(),
-};
-
-export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
-  auth: {
-    storage: isServerRuntime ? serverStorage : AsyncStorage,
-    autoRefreshToken: !isServerRuntime,
-    persistSession: !isServerRuntime,
-    detectSessionInUrl: false,
-    skipAutoInitialize: isServerRuntime,
-  },
-});
+export const supabase = createClient(supabaseUrl, supabaseAnonKey);

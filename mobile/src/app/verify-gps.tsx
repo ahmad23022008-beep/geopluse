@@ -42,15 +42,34 @@ async function getFreshLocation(): Promise<AttendanceLocation> {
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const position = await Promise.race([
-      Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Highest,
-        mayShowUserSettingsDialog: true,
-      }),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error('Waktu tunggu GPS habis. Pindah ke area terbuka lalu coba lagi.')), 20_000);
-      }),
-    ]);
+    let position;
+    try {
+      position = await Promise.race([
+        Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+          mayShowUserSettingsDialog: true,
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('TIMEOUT')), 8000);
+        }),
+      ]);
+    } catch (err) {
+      if (err instanceof Error && err.message === 'TIMEOUT') {
+        const lastKnown = await Location.getLastKnownPositionAsync({
+          maxAge: 60000,
+          requiredAccuracy: 100,
+        });
+        if (lastKnown) {
+          position = lastKnown;
+        } else {
+          throw new Error('Sinyal GPS lemah atau terlalu lama. Pastikan GPS aktif dan coba pindah ke area terbuka.');
+        }
+      } else {
+        throw err;
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
 
     const { latitude, longitude, accuracy } = position.coords;
     if (
@@ -74,8 +93,8 @@ async function getFreshLocation(): Promise<AttendanceLocation> {
       timestamp: new Date(position.timestamp).toISOString(),
     };
   } catch (error) {
-    if (error instanceof Error && error.message.includes('GPS')) throw error;
-    throw new Error('Lokasi belum dapat ditentukan. Pastikan GPS aktif dan coba lagi.');
+    if (error instanceof Error && (error.message.includes('GPS') || error.message.includes('Sinyal'))) throw error;
+    throw new Error('Sinyal GPS lemah atau terlalu lama. Pastikan GPS aktif dan coba pindah ke area terbuka.');
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -225,10 +244,15 @@ export default function VerifyGpsScreen() {
         <View style={styles.sectionHeading}>
           <Text style={styles.sectionTitle}>Lokasi saat presensi</Text>
           <Pressable accessibilityRole="button" onPress={() => void refreshLocation()} disabled={locationLoading}>
-            <Text style={styles.refresh}>{locationLoading ? 'Membaca…' : 'Perbarui GPS'}</Text>
+            <Text style={styles.refresh}>{locationLoading ? 'Mencari sinyal GPS...' : 'Coba Lagi'}</Text>
           </Pressable>
         </View>
-        {locationLoading ? <ActivityIndicator color={Brand.primary} /> : null}
+        {locationLoading ? (
+          <View style={{ gap: 8, paddingVertical: 8 }}>
+            <ActivityIndicator color={Brand.primary} />
+            <Text style={{ color: Brand.muted, fontSize: 13, textAlign: 'center' }}>Mencari sinyal GPS...</Text>
+          </View>
+        ) : null}
         {locationError ? <Notice tone="error">{locationError}</Notice> : null}
         {location ? (
           <View style={styles.locationDetails}>
